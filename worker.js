@@ -223,6 +223,8 @@ async function ensureTables(env) {
   await run('CREATE TABLE IF NOT EXISTS chain_scan (k TEXT PRIMARY KEY, cursor TEXT, done INTEGER, first_at TEXT, last_at TEXT, rows INTEGER, updated INTEGER)');
   await run('ALTER TABLE tribe_moves ADD COLUMN pkg TEXT');
   await run(`UPDATE tribe_moves SET pkg='${LEGACY_CYCLE}' WHERE pkg IS NULL`);
+  await run('CREATE INDEX IF NOT EXISTS tm_char ON tribe_moves(pkg, character_id, at)');
+  await run('CREATE INDEX IF NOT EXISTS tm_to ON tribe_moves(pkg, tribe_to, character_id, at)');
   await run(`UPDATE dist SET scope = scope || '@${LEGACY_CYCLE}' WHERE scope NOT LIKE '%@%'`);
   await run(`UPDATE places SET scope = scope || '@${LEGACY_CYCLE}' WHERE scope NOT LIKE '%@%'`);
   await run(`INSERT OR IGNORE INTO cycles (pkg, first_seen, label) VALUES ('${LEGACY_CYCLE}', ${Date.parse('2026-09-29T00:00:00Z')}, 'Cycle 7')`);
@@ -274,10 +276,12 @@ async function carryOver(req, env, me) {
 // The leader can hand the role on and name officers. Officers see everything; members see what the leader allows.
 const DEFAULT_SETTINGS = { seeDist: true, seePlaces: true, seeNames: true, memberAdd: true, memberEditOthers: false };
 async function roster(env, cy, tribe) {
-  const r = await env.DB.prepare(`WITH last AS (SELECT character_id, MAX(at) AS at FROM tribe_moves WHERE pkg = ?1 GROUP BY character_id),
-    cur AS (SELECT m.character_id, m.name FROM tribe_moves m JOIN last l ON m.character_id = l.character_id AND m.at = l.at WHERE m.pkg = ?1 AND m.tribe_to = ?2),
-    firsts AS (SELECT character_id, MIN(at) AS first_at, MAX(name) AS name FROM tribe_moves WHERE pkg = ?1 AND tribe_to = ?2 GROUP BY character_id)
-    SELECT f.character_id, COALESCE(c.name, f.name) AS name, f.first_at FROM firsts f JOIN cur c ON c.character_id = f.character_id ORDER BY f.first_at`).bind(cy, tribe).all();
+  // members now: everyone who ever joined this tribe whose latest move still has them in it (index-only lookups)
+  const r = await env.DB.prepare(`SELECT f.character_id,
+      COALESCE((SELECT y.name FROM tribe_moves y WHERE y.pkg = ?1 AND y.character_id = f.character_id AND y.name IS NOT NULL ORDER BY y.at DESC LIMIT 1), f.name) AS name, f.first_at
+    FROM (SELECT character_id, MIN(at) AS first_at, MAX(name) AS name FROM tribe_moves WHERE pkg = ?1 AND tribe_to = ?2 GROUP BY character_id) f
+    WHERE (SELECT x.tribe_to FROM tribe_moves x WHERE x.pkg = ?1 AND x.character_id = f.character_id ORDER BY x.at DESC LIMIT 1) = ?2
+    ORDER BY f.first_at`).bind(cy, tribe).all();
   return r.results;
 }
 async function tribeState(env, me, opts) {
@@ -454,7 +458,7 @@ async function scanHistory(env, pkg, pages) {
   const created = await scanStream(env, pkg, 'created:' + pkg, () => budget-- > 0, async after => {
     const d = await gql(env, `query($t:String!,$a:String){events(first:50,after:$a,filter:{type:$t}){pageInfo{hasNextPage endCursor}nodes{timestamp contents{json} transaction{digest}}}}`, { t: pkg + '::character::CharacterCreatedEvent', a: after });
     const c = d.events;
-    return { page: c.pageInfo, rows: c.nodes.map(n => ({ cid: n.contents.json.character_id, name: null, from: null, to: Number(n.contents.json.tribe_id), at: n.timestamp, how: 'created', tx: n.transaction && n.transaction.digest || n.timestamp })) };
+    return { page: c.pageInfo, rows: c.nodes.filter(n => Number(n.contents.json.tribe_id) >= PLAYER_TRIBE_MIN).map(n => ({ cid: n.contents.json.character_id, name: null, from: null, to: Number(n.contents.json.tribe_id), at: n.timestamp, how: 'created', tx: n.transaction && n.transaction.digest || n.timestamp })) };
   });
   const moved = await scanStream(env, pkg, 'moved:' + pkg, () => budget-- > 0, async after => {
     const d = await gql(env, `query($f:String!,$a:String){transactions(first:50,after:$a,filter:{function:$f}){pageInfo{hasNextPage endCursor}nodes{digest effects{timestamp objectChanges{nodes{address inputState{asMoveObject{contents{json}}} outputState{asMoveObject{contents{type{repr} json}}}}}}}}}`, { f: pkg + '::character::update_tribe', a: after });
@@ -464,7 +468,7 @@ async function scanHistory(env, pkg, pages) {
       if (!o || !o.type.repr.endsWith('::character::Character')) return;
       const i = ch.inputState && ch.inputState.asMoveObject && ch.inputState.asMoveObject.contents.json;
       const from = i ? Number(i.tribe_id) : null, to = Number(o.json.tribe_id);
-      if (from === to) return;
+      if (from === to || !((from || 0) >= PLAYER_TRIBE_MIN || to >= PLAYER_TRIBE_MIN)) return;
       rows.push({ cid: ch.address, name: o.json.metadata && o.json.metadata.name || null, from, to, at: t.effects.timestamp, how: 'moved', tx: t.digest });
     }));
     return { page: c.pageInfo, rows };
