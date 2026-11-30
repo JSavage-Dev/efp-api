@@ -1,0 +1,13 @@
+{
+  // The name must match the Worker in the Cloudflare dashboard.
+  "name": "efp-api",
+  "main": "worker.js",
+  "compatibility_date": "2026-11-01",
+  // Keep ADMIN_ADDRS and other text variables set in the dashboard (secrets like SESSION_SECRET are never touched).
+  "keep_vars": true,
+  "d1_databases": [
+    { "binding": "DB", "database_name": "efp-tribe-data", "database_id": "b2c4d8ed-e826-460f-8c39-f3c63c92ae7a" }
+  ],
+  // The api.evefrontierplanner.com domain stays managed in the dashboard: no routes here.
+  "workers_dev": false
+}

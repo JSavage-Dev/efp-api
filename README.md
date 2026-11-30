@@ -41,7 +41,8 @@ A row's **scope** is `tribe:<tribe id>@<cycle>` (shared with your tribe) or `me:
 · `GET|POST /api/tribe` · `POST /api/carry` · `GET /api/tribe-founder` · `/api/admin/*` (admins only) · `GET /api/health`
 
 ## Deploy
-See [SETUP.md](SETUP.md). Settings: `SESSION_SECRET` (secret), `ADMIN_ADDRS` (comma-separated wallet addresses),
+Cloudflare Workers Builds deploys this repo on every push to `main` (`npx wrangler deploy`, config in `wrangler.jsonc`).
+See [SETUP.md](SETUP.md) for first-time setup. Settings: `SESSION_SECRET` (secret), `ADMIN_ADDRS` (comma-separated wallet addresses),
 D1 binding `DB`. Optional: `SUI_GRAPHQL`, `WORLD_API`, `ORIGINS`, `WORLD_PKG`.
 
 ## Tests
