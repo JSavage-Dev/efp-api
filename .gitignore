@@ -1,0 +1,5 @@
+tests/.worker_test.mjs
+node_modules/
+.dev.vars
+.env
+.wrangler/

@@ -1,0 +1,56 @@
+import fs from 'node:fs';import { DatabaseSync } from 'node:sqlite';import {_test as T} from './.worker_test.mjs';
+const sq=new DatabaseSync(':memory:');sq.exec(fs.readFileSync('schema.sql','utf8'));
+const stmt=(sql)=>{let args=[];const st=sq.prepare(sql);const o={bind(...a){args=a;return o},async all(){return {results:st.all(...args)}},async first(){return st.get(...args)},async run(){const r=st.run(...args);return {meta:{changes:Number(r.changes)}}}};return o};
+const DB={prepare:stmt,async batch(a){for(const x of a)await x.run();return []}};
+const AG=98000659,ST=1000167,P7='0x7be18d6294e533bedd9a5d70a96ce8d9d4b87a7c74188ba65d3fe966bbed9d92',P8='0x8888';
+// chain history per cycle: [char, from, to, time, name]
+const H={[P7]:[['a7',ST,AG,'2026-09-30T13:00:00Z','Ann'],['b7',ST,AG,'2026-09-30T14:00:00Z','Bob'],['c7',ST,AG,'2026-10-01T09:00:00Z','Cy'],['d7',ST,AG,'2026-10-02T09:00:00Z','Dee'],['d7',AG,ST,'2026-10-20T09:00:00Z','Dee']],
+         [P8]:[['c8',ST,AG,'2026-12-10T13:00:00Z','Cy'],['a8',ST,AG,'2026-12-10T15:00:00Z','Ann']]};
+globalThis.fetch=async(u,o)=>{const q=JSON.parse(o.body),v=q.variables;let data;
+ if(q.query.includes('events('))data={events:{pageInfo:{hasNextPage:false},nodes:[]}};
+ else if(q.query.includes('transactions(')){const pkg=v.f.split('::')[0];data={transactions:{pageInfo:{hasNextPage:false,endCursor:'x'},nodes:(H[pkg]||[]).map((m,i)=>({digest:pkg+'t'+i,effects:{timestamp:m[3],objectChanges:{nodes:[{address:m[0],inputState:{asMoveObject:{contents:{json:{tribe_id:m[1]}}}},outputState:{asMoveObject:{contents:{type:{repr:pkg+'::character::Character'},json:{tribe_id:m[2],metadata:{name:m[4]}}}}}}]}}}))}}}
+ else throw new Error('unexpected '+q.query.slice(0,60));return new Response(JSON.stringify({data}))};
+const env={DB,ADMIN_ADDRS:'0xadmin'};
+const who=(n,c,cy,addr)=>({address:addr||('0x'+n),character:n,characterId:c,tribeId:AG,tribe:'The Agency',scope:'tribe:'+AG,shared:true,cycle:cy});
+const ann=who('Ann','a7',P7,'0xadmin'),bob=who('Bob','b7',P7),cy=who('Cy','c7',P7);
+const req=(m,b)=>new Request('https://x/api/x',{method:m,body:b?JSON.stringify(b):undefined,headers:{'content-type':'application/json'}});
+const get=async(me,c)=>T.space('space',req('GET'),env,me,new URL('https://x/api/space'+(c?'?cycle=previous':'')));
+const put=async(me,b,m='PUT')=>T.space('dist',req(m,b),env,me).then(()=>'ok',e=>'ERR '+e.message);
+const ok=(c,m)=>console.log((c?'PASS':'FAIL')+' · '+m);
+// data saved before cycles existed (old scope format) must move into cycle 7
+sq.exec(`INSERT INTO dist (scope,a_key,b_key,a,b,ly,by_addr,by_name,updated) VALUES ('tribe:${AG}','x','y','X','Y',5,'0xAnn','Ann',1),('me:0xBob','p','q','P','Q',7,'0xBob','Bob',1)`);
+await T.ensureTables(env);
+ok(sq.prepare("SELECT COUNT(*) n FROM dist WHERE scope LIKE '%@"+P7+"'").get().n===2,'old rows moved into cycle 7');
+let v=await T.tribeView(env,ann);ok(v.role==='leader'&&v.leader.how==='first','Ann (first in, still in) is leader');
+ok((await T.tribeView(env,bob)).role==='member','Bob is a member');
+ok(v.roster.length===3&&!v.roster.some(r=>r.name==='Dee'),'roster has 3, Dee (left) excluded');
+ok((await T.tribeView(env,bob)).roster===undefined,'members do not get the roster');
+ok((await put(bob,{a:'B1',b:'B2',ly:3,share:true}))==='ok','Bob shares a distance');
+await T.tribeAction(req('POST',{action:'settings',settings:{seeDist:false,seeNames:false}}),env,ann);
+let g=await get(cy);ok(g.dist.length===0&&g.you.limited.includes('seeDist'),'Cy (member) sees no tribe distances when hidden');
+g=await get(bob);ok(g.dist.length===2&&g.dist.some(d=>d.a==='B1'),'Bob still sees his own share + his private one');
+g=await get(ann);ok(g.dist.filter(d=>d.shared).length===2&&g.dist.some(d=>d.by_name==='Bob'),'leader sees everything with names');
+try{await T.tribeAction(req('POST',{action:'officer',id:'c7',on:true}),env,bob);ok(false,'member blocked')}catch(e){ok(/leader/.test(e.message),'member cannot change roles')}
+await T.tribeAction(req('POST',{action:'officer',id:'b7',on:true}),env,ann);
+g=await get(bob);ok(g.you.role==='officer'&&g.dist.filter(d=>d.shared).length===2,'Bob as officer sees all');
+await T.tribeAction(req('POST',{action:'settings',settings:{memberAdd:false}}),env,ann);
+ok((await put(cy,{a:'C1',b:'C2',ly:4,share:true})).startsWith('ERR'),'member cannot add when memberAdd is off');
+ok((await put(cy,{a:'C1',b:'C2',ly:4,share:false}))==='ok','member can still save privately');
+ok((await put(cy,{a:'B1',b:'B2',share:true},'DELETE')).startsWith('ERR'),"member cannot delete others' entries");
+ok((await put(bob,{a:'C1',b:'C2',ly:4,share:true}))==='ok','officer can add');
+await T.tribeAction(req('POST',{action:'handoff',id:'b7'}),env,ann);
+ok((await T.tribeView(env,bob)).role==='leader'&&(await T.tribeView(env,ann)).role==='officer','handoff: Bob leader, Ann officer');
+// ---- cycle 8 starts: new characters, Cy founds the tribe first this time
+sq.exec(`INSERT INTO cycles (pkg, first_seen) VALUES ('${P8}', ${Date.parse('2026-12-10')})`);
+const cy8=who('Cy','c8',P8),ann8=who('Ann','a8',P8,'0xadmin');
+g=await get(cy8);ok(g.you.role==='leader'&&g.you.carry&&g.you.carry.tribe&&g.dist.length===0,'cycle 8: Cy is leader, empty map, asked about carrying over: '+JSON.stringify(g.you.carry));
+ok((await get(ann8)).you.carry===null||!(await get(ann8)).you.carry.tribe,'Ann (member now) is not asked about the tribe map');
+let r=await T.carryOver(req('POST',{target:'tribe',choice:'carry'}),env,cy8);ok(r.copied===3,'carried 3 tribe distances over');
+g=await get(cy8);ok(g.dist.length===3&&!(g.you.carry&&g.you.carry.tribe),'cycle 8 now has them, prompt gone');
+g=await get(cy8,true);ok(g.readOnly&&g.dist.length>=3,'last cycle still viewable read-only');
+const ad=await T.admin('cycles',req('GET'),new URL('https://x/'),env,ann8);ok(ad.cycles.length===2&&ad.current===P8,'admin sees 2 cycles');
+const ex=await T.admin('export',req('GET'),new URL('https://x/?cycle='+P7),env,ann8);ok(ex.dist.length===5&&ex.tribeHistory.length===5&&ex.roles.length>=2,'export of cycle 7: '+ex.dist.length+' dist, '+ex.tribeHistory.length+' history, '+ex.roles.length+' roles');
+try{await T.admin('clear',req('POST',{cycle:P8}),new URL('https://x/'),env,ann8);ok(false,'')}catch(e){ok(/current cycle/.test(e.message),'cannot clear the current cycle')}
+await T.admin('clear',req('POST',{cycle:P7}),new URL('https://x/'),env,ann8);
+ok(sq.prepare("SELECT COUNT(*) n FROM dist WHERE scope LIKE '%@"+P7+"'").get().n===0&&sq.prepare("SELECT COUNT(*) n FROM dist WHERE scope LIKE '%@"+P8+"'").get().n===3,'cleared cycle 7, cycle 8 untouched');
+try{await T.admin('cycles',req('GET'),new URL('https://x/'),env,cy8);ok(false,'')}catch(e){ok(/Admins/.test(e.message),'non-admin refused')}
