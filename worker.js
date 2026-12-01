@@ -18,6 +18,7 @@
 //   PUT    /api/place  {label, sys, ls, share}  -> where one of your nodes is
 //   DELETE /api/place  {label, share}
 //   share:true saves it for your tribe; share:false (or a starter-tribe player) keeps it private.
+//   Map contents arrive locked by the browser ({k, enc}); see "end-to-end encryption" below.
 //
 // Sharing scope: a player in a starter tribe (tribe id below 98000000, e.g. Clonebank 86 = 1000167)
 // gets scope "private" - only they see their data. Anyone in a player tribe gets scope "tribe:<id>".
@@ -48,7 +49,7 @@ export default {
         await ensureTables(env);
         return json(await space(route, req, env, me, url), 200, cors);
       }
-      if (['tribe', 'carry', 'sysreview'].includes(route) || route.startsWith('admin/')) {
+      if (['tribe', 'carry', 'sysreview', 'keys', 'rewrite'].includes(route) || route.startsWith('admin/')) {
         const me = await readSession(req, env);
         if (!me) return json({ ok: false, error: 'Please sign in again' }, 401, cors);
         if (!env.DB) throw fail('Server has no database connected (binding DB)', 500);
@@ -56,6 +57,8 @@ export default {
         if (route === 'tribe') return json(req.method === 'GET' ? await tribeView(env, me) : await tribeAction(req, env, me), 200, cors);
         if (route === 'carry') return json(await carryOver(req, env, me), 200, cors);
         if (route === 'sysreview') return json(await sysReview(req, env, me), 200, cors);
+        if (route === 'keys') return json(req.method === 'GET' ? await keysView(req, env, me) : await keysAction(req, env, me), 200, cors);
+        if (route === 'rewrite') return json(await rewrite(req, env, me), 200, cors);
         if (route === 'admin/sandbox-reset') { if (!me.sandbox) throw fail('Turn the sandbox on first', 400); return json(await sandboxReset(env, me), 200, cors); }
         return json(await admin(route.slice(6), req, url, env, me), 200, cors);
       }
@@ -122,7 +125,7 @@ async function sandboxSeed(env, me) {
 }
 async function sandboxReset(env, me) {
   const t = 'tribe:' + SANDBOX_TRIBE + '@%', DB = env.DB;
-  await DB.batch([DB.prepare('DELETE FROM dist WHERE scope LIKE ?').bind(t), DB.prepare('DELETE FROM places WHERE scope LIKE ?').bind(t), DB.prepare('DELETE FROM sysdetail WHERE scope LIKE ?').bind(t), DB.prepare('DELETE FROM sysprop WHERE scope LIKE ?').bind(t), DB.prepare('DELETE FROM carry WHERE scope LIKE ?').bind(t),
+  await DB.batch([DB.prepare('DELETE FROM dist WHERE scope LIKE ?').bind(t), DB.prepare('DELETE FROM places WHERE scope LIKE ?').bind(t), DB.prepare('DELETE FROM sysdetail WHERE scope LIKE ?').bind(t), DB.prepare('DELETE FROM sysprop WHERE scope LIKE ?').bind(t), DB.prepare('DELETE FROM carry WHERE scope LIKE ?').bind(t), DB.prepare('DELETE FROM scope_keys WHERE scope LIKE ?').bind(t), DB.prepare('DELETE FROM keywraps WHERE kid NOT IN (SELECT kid FROM scope_keys)'),
     DB.prepare('DELETE FROM roles WHERE tribe = ?').bind(SANDBOX_TRIBE), DB.prepare('DELETE FROM tribe_settings WHERE tribe = ?').bind(SANDBOX_TRIBE)]);
   await sandboxSeed(env, me);
   return { ok: true, reset: true };
@@ -149,9 +152,9 @@ async function space(route, req, env, me, url) {
     if (url && url.searchParams.get('cycle') === 'previous') { rc = await prevOf(env, me); ro = true; if (!rc) return { ok: true, readOnly: true, dist: [], places: [], systems: [] }; }
     const m2 = 'me:' + me.address + '@' + rc, t2 = me.shared ? 'tribe:' + me.tribeId + '@' + rc : null, scopes = t2 ? [m2, t2] : [m2];
     const q = '(' + scopes.map(() => '?').join(',') + ')';
-    let dist = (await env.DB.prepare(`SELECT scope,a,b,ly,by_name,by_addr,updated FROM dist WHERE scope IN ${q} ORDER BY updated DESC`).bind(...scopes).all()).results;
-    let places = (await env.DB.prepare(`SELECT scope,label,sys,ls,by_name,by_addr,updated FROM places WHERE scope IN ${q} ORDER BY updated DESC`).bind(...scopes).all()).results;
-    let systems = (await env.DB.prepare(`SELECT scope,sys,data,by_name,by_addr,updated FROM sysdetail WHERE scope IN ${q} ORDER BY updated DESC`).bind(...scopes).all()).results;
+    let dist = (await env.DB.prepare(`SELECT id,scope,a,b,ly,kid,enc,by_name,by_addr,updated FROM dist WHERE scope IN ${q} ORDER BY updated DESC`).bind(...scopes).all()).results;
+    let places = (await env.DB.prepare(`SELECT id,scope,label,sys,ls,kid,enc,by_name,by_addr,updated FROM places WHERE scope IN ${q} ORDER BY updated DESC`).bind(...scopes).all()).results;
+    let systems = (await env.DB.prepare(`SELECT rowid AS id,scope,sys,data,kid,enc,by_name,by_addr,updated FROM sysdetail WHERE scope IN ${q} ORDER BY updated DESC`).bind(...scopes).all()).results;
     // what the leader lets members see (your own entries always show)
     if (member) {
       if (!set.seeDist) dist = dist.filter(r => r.scope === m2 || r.by_addr === me.address);
@@ -159,18 +162,18 @@ async function space(route, req, env, me, url) {
       if (!set.seeScans) systems = systems.filter(r => r.scope === m2 || r.by_addr === me.address);
     }
     const hideNames = member && !set.seeNames;
-    const tag = r => ({ ...r, shared: r.scope !== m2, scope: undefined, mine: r.by_addr === me.address, by_name: hideNames && r.by_addr !== me.address ? 'a tribemate' : r.by_name, by_addr: undefined });
+    const tag = r => ({ ...r, kid: r.kid || undefined, enc: r.enc || undefined, shared: r.scope !== m2, scope: undefined, mine: r.by_addr === me.address, by_name: hideNames && r.by_addr !== me.address ? 'a tribemate' : r.by_name, by_addr: undefined });
     const you = { address: me.realAddress || me.address, character: me.character, tribe: me.tribe, shared: me.shared, cycle: cy, role: T ? T.role : null, leader: T && T.leader ? T.leader.name : null,
       limited: member ? Object.keys(DEFAULT_SETTINGS).filter(k => !set[k]) : [], settings: T ? set : null, admin: isAdmin(env, me), sandbox: me.sandbox || null, carry: ro ? null : await carryNeeded(env, me, T) };
     // scan suggestions: members see their own waiting ones; officers and the leader get the review list
     let pending = [], review = [];
     if (!ro && t2) {
-      const rows = (await env.DB.prepare('SELECT p.id,p.sys,p.data,p.base,p.by_addr,p.by_name,p.created,(SELECT updated FROM sysdetail d WHERE d.scope=p.scope AND d.sys_key=p.sys_key) AS cur FROM sysprop p WHERE p.scope=? ORDER BY p.created').bind(t2).all()).results;
-      const out = r => { let data = null; try { data = JSON.parse(r.data) } catch (e) {} return { id: r.id, sys: r.sys, data, by_name: r.by_name, created: r.created, base: r.base, current: r.cur, outdated: !!(r.cur && r.base !== r.cur), mine: r.by_addr === me.address } };
+      const rows = (await env.DB.prepare('SELECT p.id,p.sys,p.data,p.kid,p.enc,p.base,p.by_addr,p.by_name,p.created,(SELECT updated FROM sysdetail d WHERE d.scope=p.scope AND d.sys_key=p.sys_key) AS cur FROM sysprop p WHERE p.scope=? ORDER BY p.created').bind(t2).all()).results;
+      const out = r => { let data = null; if (!r.kid) try { data = JSON.parse(r.data) } catch (e) {} return { id: r.id, sys: r.sys, data, kid: r.kid || undefined, enc: r.enc || undefined, by_name: r.by_name, created: r.created, base: r.base, current: r.cur, outdated: !!(r.cur && r.base !== r.cur), mine: r.by_addr === me.address } };
       pending = rows.filter(r => r.by_addr === me.address).map(out);
       if (T && T.role !== 'member') review = rows.map(out);
     }
-    return { ok: true, readOnly: ro, you, pending, review, dist: dist.map(tag), places: places.map(tag), systems: systems.map(r => { const t = tag(r); try { t.data = JSON.parse(r.data) } catch (e) { t.data = null } return t }) };
+    return { ok: true, readOnly: ro, you, pending, review, dist: dist.map(tag), places: places.map(tag), systems: systems.map(r => { const t = tag(r); t.data = null; if (!r.kid) try { t.data = JSON.parse(r.data) } catch (e) {} return t }) };
   }
   const b = await req.json().catch(() => ({}));
   const scope = b.share ? (tribe || fail('You are in a starter tribe, so your data stays private', 403)) : mine;
@@ -183,6 +186,69 @@ async function space(route, req, env, me, url) {
     if (ex && ex.by_addr !== me.address && !set.memberEditOthers) throw fail("Your tribe leader has set it so only officers can change other people's entries", 403);
     if (!ex && req.method !== 'DELETE' && !set.memberAdd) throw fail('Your tribe leader has set it so only officers can add to the shared map', 403);
   };
+  // contents arrive locked by the browser: k = a lookup code (the same name always gives the same code, but the
+  // server can't turn it back into the name), enc = the locked contents. Only the tribe's browsers hold the key.
+  // TRANSITION (until the live planner has encryption): a map with no key yet still takes the old unlocked saves.
+  // Once a browser has made a key for a map, that map only takes locked saves.
+  if (!b.k && !(await currentKid(env, scope))) return legacySave(route, req, env, me, b, scope, member, set, guard, now);
+  const s = sealed(b, req.method === 'DELETE' ? 0 : route === 'sys' ? 98304 : 2048);
+  if (s.kid && s.kid !== await currentKid(env, scope)) throw fail('Your map key changed: reload the page and try again', 409);
+  if (route === 'dist') {
+    await guard('dist', "scope=? AND a_key=? AND b_key=''", [scope, s.k]);
+    if (req.method === 'DELETE') {
+      const r = await env.DB.prepare("DELETE FROM dist WHERE scope=? AND a_key=? AND b_key=''").bind(scope, s.k).run();
+      return { ok: true, removed: r.meta.changes };
+    }
+    await roomFor(env, 'dist', scope);
+    await env.DB.prepare(`INSERT INTO dist (scope,a_key,b_key,a,b,ly,kid,enc,by_addr,by_name,updated) VALUES (?,?,'','','',0,?,?,?,?,?)
+      ON CONFLICT(scope,a_key,b_key) DO UPDATE SET kid=excluded.kid,enc=excluded.enc,by_addr=excluded.by_addr,by_name=excluded.by_name,updated=excluded.updated`)
+      .bind(scope, s.k, s.kid, s.enc, me.address, me.character, now).run();
+    return { ok: true };
+  }
+  if (route === 'place') {
+    await guard('places', 'scope=? AND by_addr=? AND label=?', [scope, me.address, s.k]);
+    if (req.method === 'DELETE') {
+      const r = await env.DB.prepare('DELETE FROM places WHERE scope=? AND by_addr=? AND label=?').bind(scope, me.address, s.k).run();
+      return { ok: true, removed: r.meta.changes };
+    }
+    await roomFor(env, 'places', scope);
+    await env.DB.prepare(`INSERT INTO places (scope,label,sys,sys_key,ls,kid,enc,by_addr,by_name,updated) VALUES (?,?,'','',NULL,?,?,?,?,?)
+      ON CONFLICT(scope,by_addr,label) DO UPDATE SET kid=excluded.kid,enc=excluded.enc,by_name=excluded.by_name,updated=excluded.updated`)
+      .bind(scope, s.k, s.kid, s.enc, me.address, me.character, now).run();
+    return { ok: true };
+  }
+  if (route === 'sys') {
+    // a scanned system is one shared document per tribe: anyone allowed to add can update it (the newest save wins)
+    const k = s.k;
+    if (b.share && member) {
+      const ex = await env.DB.prepare('SELECT by_addr FROM sysdetail WHERE scope=? AND sys_key=?').bind(scope, k).first();
+      if (req.method === 'DELETE' && ex && ex.by_addr !== me.address && !set.memberEditOthers) throw fail("Your tribe leader has set it so only officers can remove other people's scans", 403);
+      if (req.method !== 'DELETE' && !set.memberAdd) throw fail('Your tribe leader has set it so only officers can add to the shared map', 403);
+    }
+    if (req.method === 'DELETE') {
+      const r = await env.DB.prepare('DELETE FROM sysdetail WHERE scope=? AND sys_key=?').bind(scope, k).run();
+      return { ok: true, removed: r.meta.changes };
+    }
+    if (b.share && member && !set.memberScanDirect) {
+      const cur = await env.DB.prepare('SELECT updated FROM sysdetail WHERE scope=? AND sys_key=?').bind(scope, k).first();
+      const cnt = await env.DB.prepare('SELECT COUNT(*) AS n FROM sysprop WHERE scope=?').bind(scope).first();
+      if (cnt && cnt.n >= 500) throw fail('Too many scan suggestions are waiting: ask an officer to review them', 429);
+      await env.DB.prepare(`INSERT INTO sysprop (scope,sys_key,sys,data,kid,enc,base,by_addr,by_name,created) VALUES (?,?,'','',?,?,?,?,?,?)
+        ON CONFLICT(scope,sys_key,by_addr) DO UPDATE SET kid=excluded.kid,enc=excluded.enc,base=excluded.base,by_name=excluded.by_name,created=excluded.created`)
+        .bind(scope, k, s.kid, s.enc, cur ? cur.updated : null, me.address, me.character, now).run();
+      return { ok: true, pending: true, updated: now };
+    }
+    await roomFor(env, 'sysdetail', scope);
+    await env.DB.prepare(`INSERT INTO sysdetail (scope,sys_key,sys,data,kid,enc,by_addr,by_name,updated) VALUES (?,?,'','',?,?,?,?,?)
+      ON CONFLICT(scope,sys_key) DO UPDATE SET sys='',data='',kid=excluded.kid,enc=excluded.enc,by_addr=excluded.by_addr,by_name=excluded.by_name,updated=excluded.updated`)
+      .bind(scope, k, s.kid, s.enc, me.address, me.character, now).run();
+    return { ok: true, updated: now };
+  }
+  throw fail('Not found', 404);
+}
+
+// TRANSITION: the old unlocked saves, for maps that have no key yet (remove once every planner page locks)
+async function legacySave(route, req, env, me, b, scope, member, set, guard, now) {
   if (route === 'dist') {
     let a = clean(b.a, 60), c = clean(b.b, 60);
     if (keyOf(a) === keyOf(c)) throw fail('Pick two different systems');
@@ -259,9 +325,9 @@ async function sysReview(req, env, me) {
   if (b.action === 'approve') {
     const now = Date.now();
     await env.DB.batch([
-      env.DB.prepare(`INSERT INTO sysdetail (scope,sys_key,sys,data,by_addr,by_name,updated) VALUES (?,?,?,?,?,?,?)
-        ON CONFLICT(scope,sys_key) DO UPDATE SET sys=excluded.sys,data=excluded.data,by_addr=excluded.by_addr,by_name=excluded.by_name,updated=excluded.updated`)
-        .bind(scope, p.sys_key, p.sys, p.data, p.by_addr, p.by_name, now),
+      env.DB.prepare(`INSERT INTO sysdetail (scope,sys_key,sys,data,kid,enc,by_addr,by_name,updated) VALUES (?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(scope,sys_key) DO UPDATE SET sys=excluded.sys,data=excluded.data,kid=excluded.kid,enc=excluded.enc,by_addr=excluded.by_addr,by_name=excluded.by_name,updated=excluded.updated`)
+        .bind(scope, p.sys_key, p.sys, p.data, p.kid, p.enc, p.by_addr, p.by_name, now),
       env.DB.prepare('DELETE FROM sysprop WHERE id=?').bind(p.id)]);
     return { ok: true, approved: p.id, sys: p.sys, updated: now };
   }
@@ -285,6 +351,15 @@ async function ensureTables(env) {
   // members' suggested scan changes, waiting for an officer (one per member per system; a newer one replaces it)
   await run('CREATE TABLE IF NOT EXISTS sysprop (id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, sys_key TEXT NOT NULL, sys TEXT NOT NULL, data TEXT NOT NULL, base INTEGER, by_addr TEXT NOT NULL, by_name TEXT, created INTEGER NOT NULL, UNIQUE(scope, sys_key, by_addr))');
   await run('CREATE TABLE IF NOT EXISTS sysdetail (scope TEXT NOT NULL, sys_key TEXT NOT NULL, sys TEXT NOT NULL, data TEXT NOT NULL, by_addr TEXT NOT NULL, by_name TEXT, updated INTEGER NOT NULL, UNIQUE(scope, sys_key))');
+  // end-to-end encryption: browsers' public keys, which map keys exist, and each key locked for each browser
+  await run('CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, addr TEXT NOT NULL, char_id TEXT, name TEXT, tribe INTEGER, label TEXT, pub TEXT NOT NULL, created INTEGER, seen INTEGER)');
+  await run('ALTER TABLE devices ADD COLUMN blocked INTEGER');
+  await run('CREATE INDEX IF NOT EXISTS dev_addr ON devices(addr)');
+  await run('CREATE INDEX IF NOT EXISTS dev_tribe ON devices(tribe)');
+  await run('CREATE TABLE IF NOT EXISTS scope_keys (scope TEXT NOT NULL, kid TEXT NOT NULL, current INTEGER NOT NULL DEFAULT 0, chk TEXT, by_name TEXT, created INTEGER, rotate INTEGER DEFAULT 0, PRIMARY KEY(scope, kid))');
+  await run('CREATE TABLE IF NOT EXISTS keywraps (kid TEXT NOT NULL, device TEXT NOT NULL, wrap TEXT NOT NULL, by_device TEXT, created INTEGER, PRIMARY KEY(kid, device))');
+  await run('CREATE INDEX IF NOT EXISTS kw_dev ON keywraps(device)');
+  for (const t of ['dist', 'places', 'sysdetail', 'sysprop']) { await run(`ALTER TABLE ${t} ADD COLUMN kid TEXT`); await run(`ALTER TABLE ${t} ADD COLUMN enc TEXT`); }
   await run('CREATE TABLE IF NOT EXISTS tribe_moves (character_id TEXT NOT NULL, name TEXT, tribe_from INTEGER, tribe_to INTEGER NOT NULL, at TEXT NOT NULL, how TEXT NOT NULL, tx TEXT NOT NULL, UNIQUE(tx, character_id))');
   await run('CREATE TABLE IF NOT EXISTS chain_scan (k TEXT PRIMARY KEY, cursor TEXT, done INTEGER, first_at TEXT, last_at TEXT, rows INTEGER, updated INTEGER)');
   await run('ALTER TABLE tribe_moves ADD COLUMN pkg TEXT');
@@ -329,10 +404,12 @@ async function carryOver(req, env, me) {
   let copied = 0;
   if (b.choice === 'carry' && prev) {
     const from = base + '@' + prev;
-    const r1 = await env.DB.prepare('INSERT OR IGNORE INTO dist (scope,a_key,b_key,a,b,ly,by_addr,by_name,updated) SELECT ?,a_key,b_key,a,b,ly,by_addr,by_name,updated FROM dist WHERE scope = ?').bind(to, from).run();
-    const r2 = await env.DB.prepare('INSERT OR IGNORE INTO places (scope,label,sys,sys_key,ls,by_addr,by_name,updated) SELECT ?,label,sys,sys_key,ls,by_addr,by_name,updated FROM places WHERE scope = ?').bind(to, from).run();
-    const r3 = await env.DB.prepare('INSERT OR IGNORE INTO sysdetail (scope,sys_key,sys,data,by_addr,by_name,updated) SELECT ?,sys_key,sys,data,by_addr,by_name,updated FROM sysdetail WHERE scope = ?').bind(to, from).run();
+    const r1 = await env.DB.prepare('INSERT OR IGNORE INTO dist (scope,a_key,b_key,a,b,ly,kid,enc,by_addr,by_name,updated) SELECT ?,a_key,b_key,a,b,ly,kid,enc,by_addr,by_name,updated FROM dist WHERE scope = ?').bind(to, from).run();
+    const r2 = await env.DB.prepare('INSERT OR IGNORE INTO places (scope,label,sys,sys_key,ls,kid,enc,by_addr,by_name,updated) SELECT ?,label,sys,sys_key,ls,kid,enc,by_addr,by_name,updated FROM places WHERE scope = ?').bind(to, from).run();
+    const r3 = await env.DB.prepare('INSERT OR IGNORE INTO sysdetail (scope,sys_key,sys,data,kid,enc,by_addr,by_name,updated) SELECT ?,sys_key,sys,data,kid,enc,by_addr,by_name,updated FROM sysdetail WHERE scope = ?').bind(to, from).run();
     copied = r1.meta.changes + r2.meta.changes + r3.meta.changes;
+    // the copied rows stay locked with last cycle's key until a browser re-locks them with this cycle's key
+    await env.DB.prepare('INSERT OR IGNORE INTO scope_keys (scope,kid,current,chk,by_name,created,rotate) SELECT ?,kid,0,chk,by_name,created,0 FROM scope_keys WHERE scope = ?').bind(to, from).run();
   }
   await env.DB.prepare('INSERT INTO carry (scope, choice, by_name, updated) VALUES (?,?,?,?) ON CONFLICT(scope) DO UPDATE SET choice=excluded.choice, by_name=excluded.by_name, updated=excluded.updated').bind(to, b.choice, me.character, Date.now()).run();
   return { ok: true, copied };
@@ -415,6 +492,206 @@ async function tribeAction(req, env, me) {
   return { ok: true, ...(await tribeView(env, me)) };
 }
 
+// ---------------------------------------------------------------- end-to-end encryption
+// The map is locked in the browser before it is sent here, with a key the server never sees:
+//  - each browser makes its own key pair; only the public half is stored here (table devices)
+//  - each map (your private one, your tribe's) has its own random key; it is stored here only locked
+//    ("wrapped") separately for each browser allowed to read it (table keywraps), so only those browsers can open it
+//  - any browser that already holds a key passes it on to tribemates' new browsers automatically (grants);
+//    the server only decides who is allowed, from the tribe membership on the chain
+//  - when someone leaves the tribe (or a browser is removed) the tribe gets a new key and the map is re-locked with it
+const KID_RE = /^[0-9a-f]{16}$/, K_RE = /^[0-9a-f]{32}$/, DEV_RE = /^[0-9a-f]{32}$/, ENC_RE = /^e1\.([0-9a-f]{16})\.[A-Za-z0-9+/]+={0,2}$/;
+function sealed(b, max) {   // max 0: only the lookup code (deleting)
+  const k = String(b.k || '');
+  if (!K_RE.test(k)) throw fail('Please reload the page: the map is now locked in your browser before it is saved', 400);
+  if (!max) return { k };
+  const enc = String(b.enc || ''), m = enc.match(ENC_RE);
+  if (!m) throw fail('Please reload the page: the map is now locked in your browser before it is saved', 400);
+  if (enc.length > max) throw fail('That is too much detail to save', 413);
+  return { k, enc, kid: m[1] };
+}
+async function currentKid(env, scope) {
+  const r = await env.DB.prepare('SELECT kid FROM scope_keys WHERE scope = ? AND current = 1').bind(scope).first();
+  return r ? r.kid : null;
+}
+async function myScopes(env, me) {
+  const cy = me.cycle, prev = await prevOf(env, me);
+  return { me: 'me:' + me.address + '@' + cy, tribe: me.shared ? 'tribe:' + me.tribeId + '@' + cy : null,
+           mePrev: prev ? 'me:' + me.address + '@' + prev : null, tribePrev: prev && me.shared ? 'tribe:' + me.tribeId + '@' + prev : null };
+}
+async function myDevice(req, env, me) {
+  const id = String(req.headers.get('x-efp-device') || '');
+  if (!DEV_RE.test(id)) return null;
+  const d = await env.DB.prepare('SELECT * FROM devices WHERE id = ?').bind(id).first();
+  if (d && d.addr !== me.address) throw fail('This browser key belongs to another wallet: reload the page', 403);
+  return d || null;
+}
+// browsers allowed to hold a map's key: your own browsers for your map; tribemates' browsers for the tribe map
+async function eligible(env, me, scope, T) {
+  if (scope.startsWith('me:')) return (await env.DB.prepare('SELECT id, pub FROM devices WHERE addr = ?').bind(scope.slice(3).split('@')[0]).all()).results;
+  if (me.sandbox) return (await env.DB.prepare('SELECT id, pub FROM devices WHERE addr = ?').bind(me.address).all()).results;
+  const devs = (await env.DB.prepare('SELECT id, pub, char_id FROM devices WHERE tribe = ? AND blocked IS NULL').bind(me.tribeId).all()).results;
+  const inT = new Set((T && T.roster || []).map(r => r.character_id));
+  return devs.filter(d => !T || !T.scanDone || inT.has(d.char_id) || d.char_id === me.characterId);
+}
+async function keysView(req, env, me) {
+  const dev = await myDevice(req, env, me), now = Date.now(), DB = env.DB;
+  if (dev) await DB.prepare(me.sandbox ? 'UPDATE devices SET seen = ? WHERE id = ?' : 'UPDATE devices SET seen = ?, tribe = ?, char_id = ?, name = ? WHERE id = ?')
+    .bind(...(me.sandbox ? [now, dev.id] : [now, me.tribeId || null, me.characterId, me.character, dev.id])).run();
+  const S = await myScopes(env, me), T = me.shared ? await tribeState(env, me) : null, boss = !!T && T.role !== 'member';
+  const scopes = {}, allKids = [];
+  for (const [w, sc] of Object.entries(S)) {
+    if (!sc) { scopes[w] = null; continue; }
+    const ks = (await DB.prepare('SELECT kid, current, chk, rotate FROM scope_keys WHERE scope = ?').bind(sc).all()).results;
+    scopes[w] = { current: (ks.find(k => k.current) || {}).kid || null, kids: ks.map(k => ({ kid: k.kid, chk: k.chk })), rotate: ks.some(k => k.current && k.rotate) };
+    ks.forEach(k => allKids.push(k.kid));
+  }
+  // someone left the tribe (or moved to another): their browsers lose the tribe key, and the key gets changed
+  if (S.tribe && scopes.tribe.current && !me.sandbox && T) {
+    const inT = new Set(T.roster.map(r => r.character_id));
+    const holders = (await DB.prepare('SELECT w.device, d.char_id, d.tribe FROM keywraps w JOIN devices d ON d.id = w.device WHERE w.kid = ?').bind(scopes.tribe.current).all()).results;
+    const gone = holders.filter(h => h.tribe !== me.tribeId || (T.scanDone && !inT.has(h.char_id) && h.char_id !== me.characterId));
+    if (gone.length) {
+      const tk = scopes.tribe.kids.map(k => k.kid);
+      for (const g of gone) await DB.prepare(`DELETE FROM keywraps WHERE device = ? AND kid IN (${tk.map(() => '?').join(',')})`).bind(g.device, ...tk).run();
+      await DB.prepare('UPDATE scope_keys SET rotate = 1 WHERE scope = ? AND current = 1').bind(S.tribe).run();
+      scopes.tribe.rotate = true;
+    }
+  }
+  const wraps = dev && allKids.length ? (await DB.prepare(`SELECT kid, wrap FROM keywraps WHERE device = ? AND kid IN (${allKids.map(() => '?').join(',')})`).bind(dev.id, ...allKids).all()).results : [];
+  const held = new Set(wraps.map(w => w.kid)), grants = [], seen = new Set();
+  // browsers waiting for a key that this browser holds: it locks a copy for each of them
+  if (dev) for (const [w, sc] of Object.entries(S)) {
+    if (!sc || !scopes[w]) continue;
+    const kids = scopes[w].kids.map(k => k.kid).filter(k => held.has(k));
+    if (!kids.length) continue;
+    const el = await eligible(env, me, sc, T);
+    for (const kid of kids) {
+      const have = new Set((await DB.prepare('SELECT device FROM keywraps WHERE kid = ?').bind(kid).all()).results.map(r => r.device));
+      for (const d of el) if (d.id !== dev.id && !have.has(d.id) && !seen.has(kid + d.id) && grants.length < 60) { seen.add(kid + d.id); grants.push({ kid, device: d.id, pub: d.pub }); }
+    }
+  }
+  const list = sql => DB.prepare(sql);
+  const holders = boss && scopes.tribe && scopes.tribe.current ? (await list('SELECT d.id, d.name, d.label, d.created, d.seen FROM keywraps w JOIN devices d ON d.id = w.device WHERE w.kid = ? ORDER BY d.name, d.created').bind(scopes.tribe.current).all()).results : undefined;
+  const mine = (await list('SELECT id, label, created, seen FROM devices WHERE addr = ? ORDER BY created').bind(me.address).all()).results;
+  const rotate = boss && !!(scopes.tribe && scopes.tribe.rotate);
+  // the browsers a new tribe key must be locked for
+  const rotateTo = rotate ? (await eligible(env, me, S.tribe, T)).map(d => ({ device: d.id, pub: d.pub })) : undefined;
+  return { ok: true, device: dev ? dev.id : null, role: T ? T.role : null, scopes, wraps, grants, rotate, rotateTo, holders, devices: mine };
+}
+async function keysAction(req, env, me) {
+  const b = await req.json().catch(() => ({})), now = Date.now(), DB = env.DB;
+  const wrapOk = w => typeof w === 'string' && w.length < 400 && /^[A-Za-z0-9+/]+={0,2}$/.test(w);
+  if (b.action === 'register') {
+    const id = String(b.device || ''), pub = String(b.pub || '');
+    let pk; try { pk = b64d(pub) } catch (e) {}
+    if (!DEV_RE.test(id) || !pk || pk.length !== 65 || pk[0] !== 4) throw fail('Bad browser key');
+    const ex = await DB.prepare('SELECT addr, pub FROM devices WHERE id = ?').bind(id).first();
+    if (ex && (ex.addr !== me.address || ex.pub !== pub)) throw fail('That browser key is already taken', 409);
+    if (!ex) {
+      const n = await DB.prepare('SELECT COUNT(*) AS n FROM devices WHERE addr = ?').bind(me.address).first();
+      if (n && n.n >= 20) throw fail('You have 20 browsers set up: remove an old one first', 429);
+      await DB.prepare('INSERT INTO devices (id, addr, char_id, name, tribe, label, pub, created, seen) VALUES (?,?,?,?,?,?,?,?,?)')
+        .bind(id, me.address, me.characterId, me.character, me.sandbox ? null : (me.tribeId || null), String(b.label || '').slice(0, 60), pub, now, now).run();
+    }
+    const r2 = new Request(req.url, { headers: { 'x-efp-device': id } });
+    return keysView(r2, env, me);
+  }
+  const dev = await myDevice(req, env, me);
+  if (!dev) throw fail('Reload the page to set up this browser', 400);
+  const S = await myScopes(env, me), T = me.shared ? await tribeState(env, me) : null, boss = !!T && T.role !== 'member';
+  const scopeOf = w => { if (!Object.prototype.hasOwnProperty.call(S, w) || !S[w]) throw fail('Unknown map'); return S[w]; };
+  const newKey = () => { if (!KID_RE.test(String(b.kid || '')) || !K_RE.test(String(b.chk || ''))) throw fail('Bad key'); };
+  if (b.action === 'create') {   // the first browser to need a map's key makes it
+    const scope = scopeOf(b.which); newKey(); if (!wrapOk(b.wrap)) throw fail('Bad key');
+    const r = await DB.prepare('INSERT INTO scope_keys (scope, kid, current, chk, by_name, created, rotate) SELECT ?,?,1,?,?,?,0 WHERE NOT EXISTS (SELECT 1 FROM scope_keys WHERE scope = ? AND current = 1)')
+      .bind(scope, b.kid, b.chk, me.character, now, scope).run();
+    if (!r.meta.changes) throw fail('Someone just set up this key: reload the page', 409);
+    await DB.prepare('INSERT OR REPLACE INTO keywraps (kid, device, wrap, by_device, created) VALUES (?,?,?,?,?)').bind(b.kid, dev.id, b.wrap, dev.id, now).run();
+  } else if (b.action === 'grant') {   // pass a key on to browsers allowed to have it (or restore your own from a backup)
+    const list = Array.isArray(b.wraps) ? b.wraps.slice(0, 100) : [], elig = {};
+    for (const w of list) {
+      const kid = String(w.kid || ''), to = String(w.device || '');
+      if (!KID_RE.test(kid) || !DEV_RE.test(to) || !wrapOk(w.wrap)) continue;
+      const inScopes = [];
+      for (const [k, sc] of Object.entries(S)) if (sc && await DB.prepare('SELECT 1 AS x FROM scope_keys WHERE scope = ? AND kid = ?').bind(sc, kid).first()) inScopes.push(sc);
+      if (!inScopes.length) continue;
+      if (to !== dev.id && !await DB.prepare('SELECT 1 AS x FROM keywraps WHERE kid = ? AND device = ?').bind(kid, dev.id).first()) continue;
+      let ok = to === dev.id;
+      for (const sc of inScopes) { if (ok) break; elig[sc] = elig[sc] || new Set((await eligible(env, me, sc, T)).map(d => d.id)); ok = elig[sc].has(to); }
+      if (ok) await DB.prepare('INSERT OR IGNORE INTO keywraps (kid, device, wrap, by_device, created) VALUES (?,?,?,?,?)').bind(kid, to, w.wrap, dev.id, now).run();
+    }
+  } else if (b.action === 'drop') {   // a copy that didn't open (so another browser can pass on a good one)
+    await DB.prepare('DELETE FROM keywraps WHERE kid = ? AND device = ?').bind(String(b.kid || ''), dev.id).run();
+  } else if (b.action === 'rotate') {   // officers and the leader: a new tribe key, locked for every tribemate's browser
+    if (!S.tribe || !boss) throw fail('Only officers and the leader can change the tribe key', 403);
+    newKey();
+    const el = new Set((await eligible(env, me, S.tribe, T)).map(d => d.id)); el.add(dev.id);
+    const ws = (Array.isArray(b.wraps) ? b.wraps : []).filter(w => el.has(String(w.device)) && wrapOk(w.wrap));
+    if (!ws.some(w => w.device === dev.id)) throw fail('Bad key');
+    await DB.batch([DB.prepare('UPDATE scope_keys SET current = 0, rotate = 0 WHERE scope = ?').bind(S.tribe),
+      DB.prepare('INSERT INTO scope_keys (scope, kid, current, chk, by_name, created, rotate) VALUES (?,?,1,?,?,?,0)').bind(S.tribe, b.kid, b.chk, me.character, now),
+      ...ws.map(w => DB.prepare('INSERT OR REPLACE INTO keywraps (kid, device, wrap, by_device, created) VALUES (?,?,?,?,?)').bind(b.kid, w.device, w.wrap, dev.id, now))]);
+  } else if (b.action === 'revoke') {   // remove a browser: yours (lost laptop) or, for officers, a tribemate's
+    const d = await DB.prepare('SELECT * FROM devices WHERE id = ?').bind(String(b.device || '')).first();
+    if (!d) throw fail('That browser is already gone', 404);
+    if (d.id === dev.id) throw fail('That is the browser you are using now');
+    const own = d.addr === me.address;
+    if (!own && !(boss && S.tribe)) throw fail('Only officers and the leader can remove a tribemate\'s browser', 403);
+    const tcur = S.tribe ? await currentKid(env, S.tribe) : null;
+    const hadTribe = tcur && await DB.prepare('SELECT 1 AS x FROM keywraps WHERE kid = ? AND device = ?').bind(tcur, d.id).first();
+    if (own) await DB.batch([DB.prepare('DELETE FROM keywraps WHERE device = ?').bind(d.id), DB.prepare('DELETE FROM devices WHERE id = ?').bind(d.id)]);
+    else await DB.batch([DB.prepare('DELETE FROM keywraps WHERE device = ? AND kid IN (SELECT kid FROM scope_keys WHERE scope IN (?, ?))').bind(d.id, S.tribe, S.tribePrev || S.tribe),
+      DB.prepare('UPDATE devices SET blocked = 1 WHERE id = ?').bind(d.id)]);   // never offered the tribe key again (its owner can set up a new browser)
+    if (hadTribe) await DB.prepare('UPDATE scope_keys SET rotate = 1 WHERE scope = ? AND current = 1').bind(S.tribe).run();
+  } else throw fail('Unknown action');
+  return keysView(req, env, me);
+}
+// re-lock rows with a map's current key: old unlocked rows, rows carried over from last cycle, and after a key change
+const SEAL_TABLES = {
+  dist: { uniq: "a_key = ? AND b_key = ''", set: "a_key = ?, b_key = '', a = '', b = '', ly = 0" },
+  places: { uniq: 'by_addr = ? AND label = ?', by: true, set: "label = ?, sys = '', sys_key = '', ls = NULL" },
+  sysdetail: { uniq: 'sys_key = ?', set: "sys_key = ?, sys = '', data = ''" },
+  sysprop: { uniq: 'by_addr = ? AND sys_key = ?', by: true, set: "sys_key = ?, sys = '', data = ''" } };
+async function rewrite(req, env, me) {
+  const b = await req.json().catch(() => ({})), DB = env.DB;
+  const S = await myScopes(env, me), scopes = Object.values(S).filter(Boolean);
+  const T = me.shared ? await tribeState(env, me) : null, boss = !!T && T.role !== 'member', cur = {};
+  let done = 0, skipped = 0;
+  for (const it of (Array.isArray(b.items) ? b.items.slice(0, 200) : [])) {
+    const t = SEAL_TABLES[it.table];
+    let s; try { s = t && sealed(it, it.table.startsWith('sys') ? 98304 : 2048) } catch (e) { s = null }
+    const row = s && await DB.prepare(`SELECT rowid AS id, scope, by_addr, ${it.table === 'sysprop' ? 'created' : 'updated'} AS updated FROM ${it.table} WHERE rowid = ?`).bind(Number(it.id) || 0).first();
+    if (!row || !scopes.includes(row.scope) || (!row.scope.startsWith('me:') && !boss && row.by_addr !== me.address)) { skipped++; continue; }
+    if (!(row.scope in cur)) cur[row.scope] = await currentKid(env, row.scope);
+    if (s.kid !== cur[row.scope]) { skipped++; continue; }
+    const keyArgs = t.by ? [row.by_addr, s.k] : [s.k];
+    // the same entry already locked with this key? keep the newer one
+    const dup = await DB.prepare(`SELECT rowid AS id, ${it.table === 'sysprop' ? 'created' : 'updated'} AS u FROM ${it.table} WHERE scope = ? AND ${t.uniq} AND rowid <> ?`).bind(row.scope, ...keyArgs, row.id).first();
+    const mineU = row.updated;
+    if (dup) {
+      if (dup.u >= mineU) { await DB.prepare(`DELETE FROM ${it.table} WHERE rowid = ?`).bind(row.id).run(); done++; continue; }
+      await DB.prepare(`DELETE FROM ${it.table} WHERE rowid = ?`).bind(dup.id).run();
+    }
+    await DB.prepare(`UPDATE ${it.table} SET ${t.set}, kid = ?, enc = ? WHERE rowid = ?`).bind(s.k, s.kid, s.enc, row.id).run();
+    done++;
+  }
+  await dropOldKeys(env, scopes);
+  return { ok: true, done, skipped };
+}
+// an old key nothing is locked with any more is deleted (with every browser's copy of it)
+async function dropOldKeys(env, scopes) {
+  const DB = env.DB;
+  for (const sc of scopes) {
+    for (const { kid } of (await DB.prepare('SELECT kid FROM scope_keys WHERE scope = ? AND current = 0').bind(sc).all()).results) {
+      const n = await DB.prepare('SELECT (SELECT COUNT(*) FROM dist WHERE scope = ?1 AND kid = ?2) + (SELECT COUNT(*) FROM places WHERE scope = ?1 AND kid = ?2) + (SELECT COUNT(*) FROM sysdetail WHERE scope = ?1 AND kid = ?2) + (SELECT COUNT(*) FROM sysprop WHERE scope = ?1 AND kid = ?2) AS n').bind(sc, kid).first();
+      if (n && n.n) continue;
+      await DB.prepare('DELETE FROM scope_keys WHERE scope = ? AND kid = ?').bind(sc, kid).run();
+      if (!await DB.prepare('SELECT 1 AS x FROM scope_keys WHERE kid = ?').bind(kid).first()) await DB.prepare('DELETE FROM keywraps WHERE kid = ?').bind(kid).run();
+    }
+  }
+}
+
 // ---------------------------------------------------------------- admin (you): list, export and clear old cycles
 async function admin(what, req, url, env, me) {
   if (!(env.ADMIN_ADDRS || '').toLowerCase().split(/[\s,]+/).includes(me.address.toLowerCase())) throw fail('Admins only', 403);
@@ -436,7 +713,8 @@ async function admin(what, req, url, env, me) {
     await b.batch([b.prepare('DELETE FROM dist WHERE scope LIKE ?').bind(lk), b.prepare('DELETE FROM places WHERE scope LIKE ?').bind(lk), b.prepare('DELETE FROM sysdetail WHERE scope LIKE ?').bind(lk), b.prepare('DELETE FROM sysprop WHERE scope LIKE ?').bind(lk),
       b.prepare('DELETE FROM roles WHERE cycle = ?').bind(pkg), b.prepare('DELETE FROM tribe_settings WHERE cycle = ?').bind(pkg),
       b.prepare('DELETE FROM carry WHERE scope LIKE ?').bind(lk), b.prepare('DELETE FROM tribe_moves WHERE pkg = ?').bind(pkg),
-      b.prepare('DELETE FROM chain_scan WHERE k LIKE ?').bind('%:' + pkg)]);
+      b.prepare('DELETE FROM chain_scan WHERE k LIKE ?').bind('%:' + pkg), b.prepare('DELETE FROM scope_keys WHERE scope LIKE ?').bind(lk),
+      b.prepare('DELETE FROM keywraps WHERE kid NOT IN (SELECT kid FROM scope_keys)')]);
     return { ok: true, cleared: pkg };
   }
   throw fail('Not found', 404);

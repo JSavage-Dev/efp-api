@@ -17,6 +17,24 @@ const req=(m,b)=>new Request('https://x/api/x',{method:m,body:b?JSON.stringify(b
 const get=async(me,c)=>T.space('space',req('GET'),env,me,new URL('https://x/api/space'+(c?'?cycle=previous':'')));
 const put=async(me,b,m='PUT')=>T.space('dist',req(m,b),env,me).then(()=>'ok',e=>'ERR '+e.message);
 const ok=(c,m)=>console.log((c?'PASS':'FAIL')+' · '+m);
+// the browser locks map contents before saving (end-to-end encryption); this stands in for it: a key id per map,
+// lookup codes from the name, contents packed with that key id (the server never sees a real key either way)
+import crypto from 'node:crypto';
+const devs={},PUB=Buffer.concat([Buffer.from([4]),crypto.randomBytes(64)]).toString('base64'),rnd=n=>crypto.randomBytes(n).toString('hex');
+const kreq=(me,m,b)=>new Request('https://x/api/keys',{method:m,body:b?JSON.stringify(b):undefined,headers:{'content-type':'application/json','x-efp-device':devs[me.address]||=rnd(16)}});
+async function keys(me){let v=await T.keysView(kreq(me,'GET'),env,me);if(!v.device)v=await T.keysAction(kreq(me,'POST',{action:'register',device:devs[me.address],pub:PUB}),env,me);
+ for(const w of ['me','tribe'])if(v.scopes[w]&&!v.scopes[w].current)v=await T.keysAction(kreq(me,'POST',{action:'create',which:w,kid:rnd(8),chk:rnd(16),wrap:'d3JhcA=='}),env,me);return v}
+const idx=(kid,t,n)=>crypto.createHmac('sha256',kid).update(t+':'+String(n).trim().toLowerCase()).digest('hex').slice(0,32);
+const pack=(kid,o)=>'e1.'+kid+'.'+Buffer.from(JSON.stringify(o)).toString('base64');
+const unpack=r=>{if(r&&r.enc){Object.assign(r,JSON.parse(Buffer.from(r.enc.split('.')[2],'base64').toString()))}return r};
+const space0=T.space;
+T.space=async(route,rq,e,me,url)=>{
+ if(route==='space'){const g=await space0(route,rq,e,me,url);['dist','places','systems','pending','review'].forEach(k=>(g[k]||[]).forEach(unpack));return g}
+ const b=await rq.json().catch(()=>({})),v=await keys(me),kid=v.scopes[b.share?'tribe':'me']?.current||rnd(8),del=rq.method==='DELETE';
+ let o;if(route==='dist'){const [x,y]=[b.a,b.b].sort((p,q)=>p.toLowerCase()<q.toLowerCase()?-1:1);o={k:idx(kid,'d',x+'|'+y),enc:del?undefined:pack(kid,{a:x,b:y,ly:b.ly})}}
+ else if(route==='place')o={k:idx(kid,'p',b.label),enc:del?undefined:pack(kid,{label:b.label,sys:b.sys,ls:b.ls})};
+ else o={k:idx(kid,'s',b.sys),enc:del?undefined:pack(kid,{sys:b.sys,data:b.data||{}})};
+ return space0(route,new Request(rq.url,{method:rq.method,body:JSON.stringify({...o,share:b.share}),headers:{'content-type':'application/json'}}),e,me,url)};
 // data saved before cycles existed (old scope format) must move into cycle 7
 sq.exec(`INSERT INTO dist (scope,a_key,b_key,a,b,ly,by_addr,by_name,updated) VALUES ('tribe:${AG}','x','y','X','Y',5,'0xAnn','Ann',1),('me:0xBob','p','q','P','Q',7,'0xBob','Bob',1)`);
 await T.ensureTables(env);
