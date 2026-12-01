@@ -43,13 +43,23 @@ ok((await T.tribeView(env,bob)).role==='leader'&&(await T.tribeView(env,ann)).ro
 // ---- shared system scans
 const sysPut=(me,b,m='PUT')=>T.space('sys',req(m,b),env,me).then(()=>'ok',e=>'ERR '+e.message);
 await T.tribeAction(req('POST',{action:'settings',settings:{memberAdd:true,seeDist:true,seeNames:true}}),env,bob);
-ok((await sysPut(cy,{sys:'O2N-4KT',data:{bodies:[{id:'S',type:'sun',name:'Star'}],ref:'S'},share:true}))==='ok','member Cy shares a scanned system');
-g=await get(bob);ok(g.systems&&g.systems.length===1&&g.systems[0].data.bodies[0].name==='Star'&&g.systems[0].by_name==='Cy','leader sees the shared scan with who made it');
-ok((await sysPut(ann,{sys:'o2n-4kt',data:{bodies:[{id:'S',type:'sun',name:'Star'},{id:'P',type:'planet',ls:12}],ref:'S'},share:true}))==='ok','officer updates the same system (any capitalisation)');
+const rev=(me,b)=>T.sysReview(req('POST',b),env,me).then(r=>r,e=>({err:e.message}));
+let w=await T.space('sys',req('PUT',{sys:'O2N-4KT',data:{bodies:[{id:'S',type:'sun',name:'Star'}],ref:'S'},share:true}),env,cy);ok(w.pending===true,'member Cy shares a scan: it becomes a suggestion');
+g=await get(cy);ok(g.systems.filter(x=>x.shared).length===0&&g.pending.length===1&&g.review.length===0,'Cy sees it waiting; the tribe copy is unchanged; members get no review list');
+g=await get(bob);ok(g.review.length===1&&g.review[0].by_name==='Cy'&&g.review[0].data.bodies[0].name==='Star','leader sees it in the review list');
+ok((await rev(cy,{id:g.review[0].id,action:'approve'})).err,'a member cannot approve');
+let rr=await rev(bob,{id:g.review[0].id,action:'approve'});ok(rr.approved,'leader approves');
+g=await get(ann);ok(g.systems.length===1&&g.systems[0].data.bodies[0].name==='Star'&&g.systems[0].by_name==='Cy'&&g.review.length===0,'approved scan is live, credited to Cy; review list empty');
+ok((await sysPut(ann,{sys:'o2n-4kt',data:{bodies:[{id:'S',type:'sun',name:'Star'},{id:'P',type:'planet',ls:12}],ref:'S'},share:true}))==='ok','officer updates the same system directly (any capitalisation)');
 g=await get(cy);ok(g.systems.length===1&&g.systems[0].data.bodies.length===2&&g.systems[0].by_name==='Ann','one document per system, newest save wins');
+w=await T.space('sys',req('PUT',{sys:'O2N-4KT',data:{bodies:[]},share:true}),env,cy);g=await get(ann);rr=await rev(ann,{id:g.review[0].id,action:'reject'});
+g=await get(cy);ok(rr.rejected&&g.pending.length===0&&g.systems[0].data.bodies.length===2,'officer rejects a suggestion: nothing changes');
+await T.tribeAction(req('POST',{action:'settings',settings:{memberScanDirect:true}}),env,bob);
+w=await T.space('sys',req('PUT',{sys:'DIRECT-1',data:{bodies:[{id:'S',type:'sun'}]},share:true}),env,cy);ok(!w.pending,'with "publish directly" on, a member scan goes live at once');
+await T.tribeAction(req('POST',{action:'settings',settings:{memberScanDirect:false}}),env,bob);
 await T.tribeAction(req('POST',{action:'settings',settings:{seeScans:false}}),env,bob);
-g=await get(cy);ok(g.systems.length===0&&g.you.limited.includes('seeScans'),'scans hidden from members when the leader turns them off');
-ok((await get(ann)).systems.length===1,'officer still sees scans');
+g=await get(cy);ok(g.systems.filter(x=>x.shared&&x.by_name!=='Cy').length===0&&g.you.limited.includes('seeScans'),'scans hidden from members when the leader turns them off (own saves still show)');
+ok((await get(ann)).systems.length===2,'officer still sees scans');
 await T.tribeAction(req('POST',{action:'settings',settings:{seeScans:true,memberAdd:false}}),env,bob);
 ok((await sysPut(cy,{sys:'NEW-1',data:{bodies:[]},share:true})).startsWith('ERR'),'member cannot add scans when adding is off');
 ok((await sysPut(cy,{sys:'NEW-1',data:{bodies:[]},share:false}))==='ok','member can still save a scan privately online');
@@ -60,11 +70,11 @@ sq.exec(`INSERT INTO cycles (pkg, first_seen) VALUES ('${P8}', ${Date.parse('202
 const cy8=who('Cy','c8',P8),ann8=who('Ann','a8',P8,'0xadmin');
 g=await get(cy8);ok(g.you.role==='leader'&&g.you.carry&&g.you.carry.tribe&&g.dist.length===0,'cycle 8: Cy is leader, empty map, asked about carrying over: '+JSON.stringify(g.you.carry));
 ok((await get(ann8)).you.carry===null||!(await get(ann8)).you.carry.tribe,'Ann (member now) is not asked about the tribe map');
-let r=await T.carryOver(req('POST',{target:'tribe',choice:'carry'}),env,cy8);ok(r.copied===4,'carried 3 tribe distances + 1 scanned system over');
-g=await get(cy8);ok(g.dist.length===3&&g.systems.length===1&&!(g.you.carry&&g.you.carry.tribe),'cycle 8 now has them (scan too), prompt gone');
+let r=await T.carryOver(req('POST',{target:'tribe',choice:'carry'}),env,cy8);ok(r.copied===5,'carried 3 tribe distances + 2 scanned systems over');
+g=await get(cy8);ok(g.dist.length===3&&g.systems.length===2&&!(g.you.carry&&g.you.carry.tribe),'cycle 8 now has them (scan too), prompt gone');
 g=await get(cy8,true);ok(g.readOnly&&g.dist.length>=3,'last cycle still viewable read-only');
 const ad=await T.admin('cycles',req('GET'),new URL('https://x/'),env,ann8);ok(ad.cycles.length===2&&ad.current===P8,'admin sees 2 cycles');
-const ex=await T.admin('export',req('GET'),new URL('https://x/?cycle='+P7),env,ann8);ok(ex.systems.length===2&&ex.dist.length===5&&ex.tribeHistory.length===5&&ex.roles.length>=2,'export of cycle 7: '+ex.dist.length+' dist, '+ex.tribeHistory.length+' history, '+ex.roles.length+' roles');
+const ex=await T.admin('export',req('GET'),new URL('https://x/?cycle='+P7),env,ann8);ok(ex.systems.length===3&&ex.dist.length===5&&ex.tribeHistory.length===5&&ex.roles.length>=2,'export of cycle 7: '+ex.dist.length+' dist, '+ex.tribeHistory.length+' history, '+ex.roles.length+' roles');
 try{await T.admin('clear',req('POST',{cycle:P8}),new URL('https://x/'),env,ann8);ok(false,'')}catch(e){ok(/current cycle/.test(e.message),'cannot clear the current cycle')}
 await T.admin('clear',req('POST',{cycle:P7}),new URL('https://x/'),env,ann8);
 ok(sq.prepare("SELECT COUNT(*) n FROM dist WHERE scope LIKE '%@"+P7+"'").get().n===0&&sq.prepare("SELECT COUNT(*) n FROM dist WHERE scope LIKE '%@"+P8+"'").get().n===3,'cleared cycle 7, cycle 8 untouched');

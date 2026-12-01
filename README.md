@@ -18,6 +18,7 @@ can check what it does with their data. The planner site itself (https://evefron
 |---|---|
 | `dist` | system A, system B, light-years, who added it (wallet address + character name), when, and its scope |
 | `places` | a node's label, its system and light-seconds, who added it, when, and its scope |
+| `sysprop` | members' suggested scan changes waiting for an officer to approve or reject |
 | `sysdetail` | one scanned solar system (suns, planets, belts, scan spots, readings in light-seconds), who saved it last, when, and its scope |
 | `roles`, `tribe_settings` | officer/leader choices and the leader's member settings, per tribe and cycle |
 | `carry` | whether a player / tribe chose to carry data into a new cycle |
@@ -30,6 +31,7 @@ A row's **scope** is `tribe:<tribe id>@<cycle>` (shared with your tribe) or `me:
 - **Other tribes: no.** Every read and write is limited to your own scope and your own tribe's scope, and your
   tribe comes from the chain at sign-in, not from anything your browser claims.
 - **Your tribe:** officers and the leader see everything shared with the tribe; members see what the leader allows.
+  Members' changes to shared solar-system scans are suggestions until an officer approves them (the leader can switch that off).
   Your own entries always show for you.
 - **Starter tribes** (ids below 98000000, e.g. Clonebank 86) never share: everything stays private.
 - **The site owner:** honestly, the owner of the Cloudflare account can read the database, as with any hosted
@@ -38,7 +40,7 @@ A row's **scope** is `tribe:<tribe id>@<cycle>` (shared with your tribe) or `me:
   data it cannot read.
 
 ## Endpoints
-`POST /api/login` · `GET /api/me` · `GET /api/space[?cycle=previous]` · `PUT|DELETE /api/dist` · `PUT|DELETE /api/place` · `PUT|DELETE /api/sys`
+`POST /api/login` · `GET /api/me` · `GET /api/space[?cycle=previous]` · `PUT|DELETE /api/dist` · `PUT|DELETE /api/place` · `PUT|DELETE /api/sys` · `POST /api/sysreview`
 · `GET|POST /api/tribe` · `POST /api/carry` · `GET /api/tribe-founder` · `/api/admin/*` (admins only) · `GET /api/health`
 
 ## Deploy

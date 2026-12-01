@@ -48,13 +48,14 @@ export default {
         await ensureTables(env);
         return json(await space(route, req, env, me, url), 200, cors);
       }
-      if (['tribe', 'carry'].includes(route) || route.startsWith('admin/')) {
+      if (['tribe', 'carry', 'sysreview'].includes(route) || route.startsWith('admin/')) {
         const me = await readSession(req, env);
         if (!me) return json({ ok: false, error: 'Please sign in again' }, 401, cors);
         if (!env.DB) throw fail('Server has no database connected (binding DB)', 500);
         await ensureTables(env);
         if (route === 'tribe') return json(req.method === 'GET' ? await tribeView(env, me) : await tribeAction(req, env, me), 200, cors);
         if (route === 'carry') return json(await carryOver(req, env, me), 200, cors);
+        if (route === 'sysreview') return json(await sysReview(req, env, me), 200, cors);
         if (route === 'admin/sandbox-reset') { if (!me.sandbox) throw fail('Turn the sandbox on first', 400); return json(await sandboxReset(env, me), 200, cors); }
         return json(await admin(route.slice(6), req, url, env, me), 200, cors);
       }
@@ -121,7 +122,7 @@ async function sandboxSeed(env, me) {
 }
 async function sandboxReset(env, me) {
   const t = 'tribe:' + SANDBOX_TRIBE + '@%', DB = env.DB;
-  await DB.batch([DB.prepare('DELETE FROM dist WHERE scope LIKE ?').bind(t), DB.prepare('DELETE FROM places WHERE scope LIKE ?').bind(t), DB.prepare('DELETE FROM sysdetail WHERE scope LIKE ?').bind(t), DB.prepare('DELETE FROM carry WHERE scope LIKE ?').bind(t),
+  await DB.batch([DB.prepare('DELETE FROM dist WHERE scope LIKE ?').bind(t), DB.prepare('DELETE FROM places WHERE scope LIKE ?').bind(t), DB.prepare('DELETE FROM sysdetail WHERE scope LIKE ?').bind(t), DB.prepare('DELETE FROM sysprop WHERE scope LIKE ?').bind(t), DB.prepare('DELETE FROM carry WHERE scope LIKE ?').bind(t),
     DB.prepare('DELETE FROM roles WHERE tribe = ?').bind(SANDBOX_TRIBE), DB.prepare('DELETE FROM tribe_settings WHERE tribe = ?').bind(SANDBOX_TRIBE)]);
   await sandboxSeed(env, me);
   return { ok: true, reset: true };
@@ -161,7 +162,15 @@ async function space(route, req, env, me, url) {
     const tag = r => ({ ...r, shared: r.scope !== m2, scope: undefined, mine: r.by_addr === me.address, by_name: hideNames && r.by_addr !== me.address ? 'a tribemate' : r.by_name, by_addr: undefined });
     const you = { address: me.realAddress || me.address, character: me.character, tribe: me.tribe, shared: me.shared, cycle: cy, role: T ? T.role : null, leader: T && T.leader ? T.leader.name : null,
       limited: member ? Object.keys(DEFAULT_SETTINGS).filter(k => !set[k]) : [], settings: T ? set : null, admin: isAdmin(env, me), sandbox: me.sandbox || null, carry: ro ? null : await carryNeeded(env, me, T) };
-    return { ok: true, readOnly: ro, you, dist: dist.map(tag), places: places.map(tag), systems: systems.map(r => { const t = tag(r); try { t.data = JSON.parse(r.data) } catch (e) { t.data = null } return t }) };
+    // scan suggestions: members see their own waiting ones; officers and the leader get the review list
+    let pending = [], review = [];
+    if (!ro && t2) {
+      const rows = (await env.DB.prepare('SELECT p.id,p.sys,p.data,p.base,p.by_addr,p.by_name,p.created,(SELECT updated FROM sysdetail d WHERE d.scope=p.scope AND d.sys_key=p.sys_key) AS cur FROM sysprop p WHERE p.scope=? ORDER BY p.created').bind(t2).all()).results;
+      const out = r => { let data = null; try { data = JSON.parse(r.data) } catch (e) {} return { id: r.id, sys: r.sys, data, by_name: r.by_name, created: r.created, base: r.base, current: r.cur, outdated: !!(r.cur && r.base !== r.cur), mine: r.by_addr === me.address } };
+      pending = rows.filter(r => r.by_addr === me.address).map(out);
+      if (T && T.role !== 'member') review = rows.map(out);
+    }
+    return { ok: true, readOnly: ro, you, pending, review, dist: dist.map(tag), places: places.map(tag), systems: systems.map(r => { const t = tag(r); try { t.data = JSON.parse(r.data) } catch (e) { t.data = null } return t }) };
   }
   const b = await req.json().catch(() => ({}));
   const scope = b.share ? (tribe || fail('You are in a starter tribe, so your data stays private', 403)) : mine;
@@ -220,6 +229,15 @@ async function space(route, req, env, me, url) {
     }
     const data = JSON.stringify(b.data || {});
     if (data.length > 65536) throw fail('That system has too much detail to save (64 KB limit)', 413);
+    if (b.share && member && !set.memberScanDirect) {
+      const cur = await env.DB.prepare('SELECT updated FROM sysdetail WHERE scope=? AND sys_key=?').bind(scope, k).first();
+      const cnt = await env.DB.prepare('SELECT COUNT(*) AS n FROM sysprop WHERE scope=?').bind(scope).first();
+      if (cnt && cnt.n >= 500) throw fail('Too many scan suggestions are waiting: ask an officer to review them', 429);
+      await env.DB.prepare(`INSERT INTO sysprop (scope,sys_key,sys,data,base,by_addr,by_name,created) VALUES (?,?,?,?,?,?,?,?)
+        ON CONFLICT(scope,sys_key,by_addr) DO UPDATE SET sys=excluded.sys,data=excluded.data,base=excluded.base,by_name=excluded.by_name,created=excluded.created`)
+        .bind(scope, k, sys, data, cur ? cur.updated : null, me.address, me.character, now).run();
+      return { ok: true, pending: true, updated: now };
+    }
     await roomFor(env, 'sysdetail', scope);
     await env.DB.prepare(`INSERT INTO sysdetail (scope,sys_key,sys,data,by_addr,by_name,updated) VALUES (?,?,?,?,?,?,?)
       ON CONFLICT(scope,sys_key) DO UPDATE SET sys=excluded.sys,data=excluded.data,by_addr=excluded.by_addr,by_name=excluded.by_name,updated=excluded.updated`)
@@ -227,6 +245,28 @@ async function space(route, req, env, me, url) {
     return { ok: true, updated: now };
   }
   throw fail('Not found', 404);
+}
+
+// officers and the leader approve (publish, credited to the member) or reject a suggested scan
+async function sysReview(req, env, me) {
+  if (!me.shared) throw fail('Starter tribes have no shared map', 403);
+  const T = await tribeState(env, me);
+  if (T.role === 'member') throw fail('Only officers and the leader can review scans', 403);
+  const b = await req.json().catch(() => ({}));
+  const scope = 'tribe:' + me.tribeId + '@' + me.cycle;
+  const p = await env.DB.prepare('SELECT * FROM sysprop WHERE id=? AND scope=?').bind(Number(b.id) || 0, scope).first();
+  if (!p) throw fail('That suggestion is gone (already reviewed?)', 404);
+  if (b.action === 'approve') {
+    const now = Date.now();
+    await env.DB.batch([
+      env.DB.prepare(`INSERT INTO sysdetail (scope,sys_key,sys,data,by_addr,by_name,updated) VALUES (?,?,?,?,?,?,?)
+        ON CONFLICT(scope,sys_key) DO UPDATE SET sys=excluded.sys,data=excluded.data,by_addr=excluded.by_addr,by_name=excluded.by_name,updated=excluded.updated`)
+        .bind(scope, p.sys_key, p.sys, p.data, p.by_addr, p.by_name, now),
+      env.DB.prepare('DELETE FROM sysprop WHERE id=?').bind(p.id)]);
+    return { ok: true, approved: p.id, sys: p.sys, updated: now };
+  }
+  if (b.action === 'reject') { await env.DB.prepare('DELETE FROM sysprop WHERE id=?').bind(p.id).run(); return { ok: true, rejected: p.id }; }
+  throw fail('Choose approve or reject');
 }
 
 // ---------------------------------------------------------------- cycles
@@ -242,6 +282,8 @@ async function ensureTables(env) {
   await run('CREATE TABLE IF NOT EXISTS tribe_settings (cycle TEXT NOT NULL, tribe INTEGER NOT NULL, json TEXT NOT NULL, updated INTEGER, UNIQUE(cycle, tribe))');
   await run('CREATE TABLE IF NOT EXISTS carry (scope TEXT PRIMARY KEY, choice TEXT NOT NULL, by_name TEXT, updated INTEGER)');
   // one scanned solar system per scope: suns, planets, belts, scan spots and readings, as the planner stores them
+  // members' suggested scan changes, waiting for an officer (one per member per system; a newer one replaces it)
+  await run('CREATE TABLE IF NOT EXISTS sysprop (id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, sys_key TEXT NOT NULL, sys TEXT NOT NULL, data TEXT NOT NULL, base INTEGER, by_addr TEXT NOT NULL, by_name TEXT, created INTEGER NOT NULL, UNIQUE(scope, sys_key, by_addr))');
   await run('CREATE TABLE IF NOT EXISTS sysdetail (scope TEXT NOT NULL, sys_key TEXT NOT NULL, sys TEXT NOT NULL, data TEXT NOT NULL, by_addr TEXT NOT NULL, by_name TEXT, updated INTEGER NOT NULL, UNIQUE(scope, sys_key))');
   await run('CREATE TABLE IF NOT EXISTS tribe_moves (character_id TEXT NOT NULL, name TEXT, tribe_from INTEGER, tribe_to INTEGER NOT NULL, at TEXT NOT NULL, how TEXT NOT NULL, tx TEXT NOT NULL, UNIQUE(tx, character_id))');
   await run('CREATE TABLE IF NOT EXISTS chain_scan (k TEXT PRIMARY KEY, cursor TEXT, done INTEGER, first_at TEXT, last_at TEXT, rows INTEGER, updated INTEGER)');
@@ -299,7 +341,7 @@ async function carryOver(req, env, me) {
 // ---------------------------------------------------------------- tribe roles
 // Leader: whoever holds the role on the site, else the earliest member (by join history) still in the tribe.
 // The leader can hand the role on and name officers. Officers see everything; members see what the leader allows.
-const DEFAULT_SETTINGS = { seeDist: true, seePlaces: true, seeScans: true, seeNames: true, memberAdd: true, memberEditOthers: false };
+const DEFAULT_SETTINGS = { seeDist: true, seePlaces: true, seeScans: true, seeNames: true, memberAdd: true, memberEditOthers: false, memberScanDirect: false };
 async function roster(env, cy, tribe) {
   // members now: everyone who ever joined this tribe whose latest move still has them in it (index-only lookups)
   const r = await env.DB.prepare(`SELECT f.character_id,
@@ -385,13 +427,13 @@ async function admin(what, req, url, env, me) {
   if (!cycles.some(c => c.pkg === pkg)) throw fail('Unknown cycle');
   const lk = '%@' + pkg, all = (sql, ...a) => env.DB.prepare(sql).bind(...a).all().then(r => r.results);
   if (what === 'export') return { ok: true, cycle: cycles.find(c => c.pkg === pkg), exported: new Date().toISOString(),
-    dist: await all('SELECT * FROM dist WHERE scope LIKE ?', lk), places: await all('SELECT * FROM places WHERE scope LIKE ?', lk), systems: await all('SELECT * FROM sysdetail WHERE scope LIKE ?', lk),
+    dist: await all('SELECT * FROM dist WHERE scope LIKE ?', lk), places: await all('SELECT * FROM places WHERE scope LIKE ?', lk), systems: await all('SELECT * FROM sysdetail WHERE scope LIKE ?', lk), suggestions: await all('SELECT * FROM sysprop WHERE scope LIKE ?', lk),
     roles: await all('SELECT * FROM roles WHERE cycle = ?', pkg), settings: await all('SELECT * FROM tribe_settings WHERE cycle = ?', pkg),
     carry: await all('SELECT * FROM carry WHERE scope LIKE ?', lk), tribeHistory: await all('SELECT * FROM tribe_moves WHERE pkg = ?', pkg) };
   if (what === 'clear' && req.method === 'POST') {
     if (pkg === latest) throw fail('That is the current cycle: it can only be cleared once a newer one has started', 400);
     const b = env.DB;
-    await b.batch([b.prepare('DELETE FROM dist WHERE scope LIKE ?').bind(lk), b.prepare('DELETE FROM places WHERE scope LIKE ?').bind(lk), b.prepare('DELETE FROM sysdetail WHERE scope LIKE ?').bind(lk),
+    await b.batch([b.prepare('DELETE FROM dist WHERE scope LIKE ?').bind(lk), b.prepare('DELETE FROM places WHERE scope LIKE ?').bind(lk), b.prepare('DELETE FROM sysdetail WHERE scope LIKE ?').bind(lk), b.prepare('DELETE FROM sysprop WHERE scope LIKE ?').bind(lk),
       b.prepare('DELETE FROM roles WHERE cycle = ?').bind(pkg), b.prepare('DELETE FROM tribe_settings WHERE cycle = ?').bind(pkg),
       b.prepare('DELETE FROM carry WHERE scope LIKE ?').bind(lk), b.prepare('DELETE FROM tribe_moves WHERE pkg = ?').bind(pkg),
       b.prepare('DELETE FROM chain_scan WHERE k LIKE ?').bind('%:' + pkg)]);
