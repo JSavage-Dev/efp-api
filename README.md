@@ -18,6 +18,7 @@ can check what it does with their data. The planner site itself (https://evefron
 |---|---|
 | `dist` | system A, system B, light-years, who added it (wallet address + character name), when, and its scope |
 | `places` | a node's label, its system and light-seconds, who added it, when, and its scope |
+| `sysdetail` | one scanned solar system (suns, planets, belts, scan spots, readings in light-seconds), who saved it last, when, and its scope |
 | `roles`, `tribe_settings` | officer/leader choices and the leader's member settings, per tribe and cycle |
 | `carry` | whether a player / tribe chose to carry data into a new cycle |
 | `tribe_moves`, `chain_scan` | a copy of public Sui data: which character joined or left which tribe, and when |
@@ -37,7 +38,7 @@ A row's **scope** is `tribe:<tribe id>@<cycle>` (shared with your tribe) or `me:
   data it cannot read.
 
 ## Endpoints
-`POST /api/login` · `GET /api/me` · `GET /api/space[?cycle=previous]` · `PUT|DELETE /api/dist` · `PUT|DELETE /api/place`
+`POST /api/login` · `GET /api/me` · `GET /api/space[?cycle=previous]` · `PUT|DELETE /api/dist` · `PUT|DELETE /api/place` · `PUT|DELETE /api/sys`
 · `GET|POST /api/tribe` · `POST /api/carry` · `GET /api/tribe-founder` · `/api/admin/*` (admins only) · `GET /api/health`
 
 ## Deploy
