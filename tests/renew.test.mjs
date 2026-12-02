@@ -1,0 +1,15 @@
+import {_test as T} from './.worker_test.mjs';
+const ok=(c,m)=>console.log((c?'PASS':'FAIL')+' · '+m);
+const env={SESSION_SECRET:'test-secret'},now=Date.now(),day=86400000;
+const tok=c=>T.signToken({a:'0xabc',c:'c1',n:'Ann',t:98000659,tn:'The Agency',s:'tribe:98000659',cy:'0xp7',...c},env.SESSION_SECRET);
+const rq=t=>new Request('https://x/api/renew',{method:'POST',headers:{Authorization:'Bearer '+t}});
+const chain=(tribe)=>async()=>({characterId:'c1',name:'Ann',tribeId:tribe,tribeName:'T',cycle:'0xp7'});
+const r=await T.renew(rq(await tok({si:now-3*day,exp:now-1000})),env,chain(98000659));
+ok(r.ok&&Date.parse(r.expires)>now+11*3600000,'an expired session from 3 days ago renews for 12 more hours');
+const back=await T.checkToken(r.token,env.SESSION_SECRET);ok(back.si===now-3*day,'the original sign-in time is kept (30 days is counted from it)');
+const moved=await T.renew(rq(await tok({si:now-day,exp:now-1000})),env,chain(98000777));ok(moved.tribeId===98000777&&moved.scope==='tribe:98000777','renewal re-reads the tribe: a player who moved tribes gets the new one');
+const err=async(t,l)=>T.renew(rq(t),env,l||chain(98000659)).then(()=>'renewed',e=>e.status||e.message);
+ok(await err(await tok({si:now-31*day,exp:now-1000}))===401,'after 30 days: sign in again');
+ok(await err(await tok({exp:now+1000}))===401,'an older session without a sign-in time: sign in again');
+ok(await err((await tok({si:now,exp:now}))+'x')===401,'a tampered token is refused');
+ok(await err(await tok({si:now,exp:now}),async()=>null)===401,'no character on the chain any more: sign in again');

@@ -25,7 +25,8 @@
 
 const SITE_TAG = 'evefrontierplanner.com sign-in';
 const MAX_AGE_MIN = 10;          // a signed sign-in message is good for this long
-const SESSION_HOURS = 12;        // then sign in again (tribe is re-checked every sign-in)
+const SESSION_HOURS = 12;        // a session token lasts this long, then the page renews it quietly...
+const RENEW_DAYS = 30;           // ...re-checking the tribe on the chain each time, for up to this long after signing in
 const PLAYER_TRIBE_MIN = 98000000;
 const STARTER_TRIBES = { 1000167: 'Clonebank 86' };
 
@@ -36,6 +37,7 @@ export default {
     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
     try {
       if (url.pathname.endsWith('/api/login') && req.method === 'POST') return json(await login(req, env), 200, cors);
+      if (url.pathname.endsWith('/api/renew') && req.method === 'POST') return json(await renew(req, env), 200, cors);
       if (url.pathname.endsWith('/api/me')) {
         const s = await readSession(req, env);
         return s ? json({ ok: true, ...s }, 200, cors) : json({ ok: false, error: 'Not signed in' }, 401, cors);
@@ -94,7 +96,21 @@ async function login(req, env) {
   const scope = who.tribeId && who.tribeId >= PLAYER_TRIBE_MIN ? 'tribe:' + who.tribeId : 'private';
   if (env.DB) { await ensureTables(env); await env.DB.prepare('INSERT OR IGNORE INTO cycles (pkg, first_seen) VALUES (?, ?)').bind(who.cycle, Date.now()).run(); }
   const claims = { a: address, c: who.characterId, n: who.name, t: who.tribeId, tn: who.tribeName, s: scope, cy: who.cycle,
-                   exp: Date.now() + SESSION_HOURS * 3600000 };
+                   si: Date.now(), exp: Date.now() + SESSION_HOURS * 3600000 };
+  return { ok: true, token: await signToken(claims, env.SESSION_SECRET), ...view(claims) };
+}
+// A session (even one just ran out) is renewed without a new wallet signature for up to RENEW_DAYS after signing in.
+// The character and tribe are read from the chain again every time, so leaving a tribe still takes effect within hours.
+async function renew(req, env, lookup = lookupCharacter) {
+  if (!env.SESSION_SECRET) throw fail('Server is missing SESSION_SECRET', 500);
+  const h = req.headers.get('Authorization') || '', tok = h.startsWith('Bearer ') ? h.slice(7) : '';
+  const c = tok && await checkToken(tok, env.SESSION_SECRET);
+  if (!c || !c.si || !c.cy || Date.now() - c.si > RENEW_DAYS * 86400000) throw fail('Please sign in again with EVE Vault', 401);
+  const who = await lookup(c.a, env);
+  if (!who || !who.characterId) throw fail('Please sign in again with EVE Vault', 401);
+  const scope = who.tribeId && who.tribeId >= PLAYER_TRIBE_MIN ? 'tribe:' + who.tribeId : 'private';
+  const claims = { a: c.a, c: who.characterId, n: who.name, t: who.tribeId, tn: who.tribeName, s: scope, cy: who.cycle,
+                   si: c.si, exp: Date.now() + SESSION_HOURS * 3600000 };
   return { ok: true, token: await signToken(claims, env.SESSION_SECRET), ...view(claims) };
 }
 function view(c) {
