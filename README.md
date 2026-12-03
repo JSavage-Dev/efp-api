@@ -61,8 +61,7 @@ browser *and* your key backup loses your private map (the tribe map comes back f
 - **The site owner:** can see the database, but the map in it is locked: names, systems, distances and scans can't be
   read without a key only the tribe's browsers hold. The admin tools list cycles, export an old cycle (still locked)
   and clear it.
-- **Transition:** until the live planner page has encryption too, a map with no key yet still accepts the old unlocked
-  saves. As soon as a map has a key it only accepts locked saves.
+- **Unlocked saves are refused.** Every map only accepts locked entries.
 
 ## Endpoints
 `POST /api/login` · `GET /api/me` · `GET /api/space[?cycle=previous]` · `PUT|DELETE /api/dist` · `PUT|DELETE /api/place` · `PUT|DELETE /api/sys` · `POST /api/sysreview`

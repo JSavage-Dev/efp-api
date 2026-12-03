@@ -62,7 +62,7 @@ ok(!sq.prepare('SELECT 1 FROM scope_keys WHERE kid=?').get(TK)&&!sq.prepare('SEL
 // a plain (unlocked) save is refused
 ok(await T.space('dist',req('PUT',{a:'P',b:'Q',ly:3,share:true}),env,ann).then(()=>false,e=>/locked/.test(e.message)),'saving unlocked data is refused');
 ok(await T.space('dist',req('PUT',{k:rnd(16),enc:'e1.'+TK+'.QQ==',share:true}),env,ann).then(()=>false,e=>/key changed/.test(e.message)),'saving with an old key is refused');
-ok(await T.space('dist',req('PUT',{a:'P',b:'Q',ly:3,share:false}),env,bob).then(()=>true,e=>e.message),'transition: a map with no key yet still takes an old unlocked save');
+ok(await T.space('dist',req('PUT',{a:'P',b:'Q',ly:3,share:false}),env,bob).then(()=>false,e=>/locked/.test(e.message)),'an unlocked save is refused even on a map with no key yet');
 // own browsers: a second browser gets your private key from your first; removing a browser
 await act(ann,A,{action:'create',which:'me',kid:rnd(8),chk:rnd(16),wrap:'TUU='});await reg(ann,A2);
 v=await view(ann,A);ok(v.grants.some(g=>g.device===A2)&&v.devices.length===2,"Ann's new browser waits for her keys; she sees both browsers");

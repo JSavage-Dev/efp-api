@@ -237,9 +237,6 @@ async function space(route, req, env, me, url) {
   };
   // contents arrive locked by the browser: k = a lookup code (the same name always gives the same code, but the
   // server can't turn it back into the name), enc = the locked contents. Only the tribe's browsers hold the key.
-  // TRANSITION (until the live planner has encryption): a map with no key yet still takes the old unlocked saves.
-  // Once a browser has made a key for a map, that map only takes locked saves.
-  if (!b.k && !(await currentKid(env, scope))) return legacySave(route, req, env, me, b, scope, member, set, guard, now);
   const s = sealed(b, req.method === 'DELETE' ? 0 : route === 'sys' ? 98304 : 2048);
   if (s.kid && s.kid !== await currentKid(env, scope)) throw fail('Your map key changed: reload the page and try again', 409);
   if (route === 'dist') {
@@ -291,72 +288,6 @@ async function space(route, req, env, me, url) {
     await env.DB.prepare(`INSERT INTO sysdetail (scope,sys_key,sys,data,kid,enc,by_addr,by_name,updated) VALUES (?,?,'','',?,?,?,?,?)
       ON CONFLICT(scope,sys_key) DO UPDATE SET sys='',data='',kid=excluded.kid,enc=excluded.enc,by_addr=excluded.by_addr,by_name=excluded.by_name,updated=excluded.updated`)
       .bind(scope, k, s.kid, s.enc, me.address, me.character, now).run();
-    return { ok: true, updated: now };
-  }
-  throw fail('Not found', 404);
-}
-
-// TRANSITION: the old unlocked saves, for maps that have no key yet (remove once every planner page locks)
-async function legacySave(route, req, env, me, b, scope, member, set, guard, now) {
-  if (route === 'dist') {
-    let a = clean(b.a, 60), c = clean(b.b, 60);
-    if (keyOf(a) === keyOf(c)) throw fail('Pick two different systems');
-    if (keyOf(a) > keyOf(c)) [a, c] = [c, a];
-    await guard('dist', 'scope=? AND a_key=? AND b_key=?', [scope, keyOf(a), keyOf(c)]);
-    if (req.method === 'DELETE') {
-      const r = await env.DB.prepare('DELETE FROM dist WHERE scope=? AND a_key=? AND b_key=?').bind(scope, keyOf(a), keyOf(c)).run();
-      return { ok: true, removed: r.meta.changes };
-    }
-    const ly = Number(b.ly);
-    if (!(ly > 0 && ly < 100000)) throw fail('Light-years must be a positive number');
-    await roomFor(env, 'dist', scope);
-    await env.DB.prepare(`INSERT INTO dist (scope,a_key,b_key,a,b,ly,by_addr,by_name,updated) VALUES (?,?,?,?,?,?,?,?,?)
-      ON CONFLICT(scope,a_key,b_key) DO UPDATE SET ly=excluded.ly,by_addr=excluded.by_addr,by_name=excluded.by_name,updated=excluded.updated`)
-      .bind(scope, keyOf(a), keyOf(c), a, c, ly, me.address, me.character, now).run();
-    return { ok: true };
-  }
-  if (route === 'place') {
-    const label = clean(b.label, 80);
-    await guard('places', 'scope=? AND by_addr=? AND label=?', [scope, me.address, label]);
-    if (req.method === 'DELETE') {
-      const r = await env.DB.prepare('DELETE FROM places WHERE scope=? AND by_addr=? AND label=?').bind(scope, me.address, label).run();
-      return { ok: true, removed: r.meta.changes };
-    }
-    const sys = clean(b.sys, 60), ls = b.ls == null || b.ls === '' ? null : Number(b.ls);
-    if (ls != null && !(ls >= 0 && ls < 1e7)) throw fail('Light-seconds must be a positive number');
-    await roomFor(env, 'places', scope);
-    await env.DB.prepare(`INSERT INTO places (scope,label,sys,sys_key,ls,by_addr,by_name,updated) VALUES (?,?,?,?,?,?,?,?)
-      ON CONFLICT(scope,by_addr,label) DO UPDATE SET sys=excluded.sys,sys_key=excluded.sys_key,ls=excluded.ls,by_name=excluded.by_name,updated=excluded.updated`)
-      .bind(scope, label, sys, keyOf(sys), ls, me.address, me.character, now).run();
-    return { ok: true };
-  }
-  if (route === 'sys') {
-    // a scanned system is one shared document per tribe: anyone allowed to add can update it (the newest save wins)
-    const sys = clean(b.sys, 60), k = keyOf(sys);
-    if (b.share && member) {
-      const ex = await env.DB.prepare('SELECT by_addr FROM sysdetail WHERE scope=? AND sys_key=?').bind(scope, k).first();
-      if (req.method === 'DELETE' && ex && ex.by_addr !== me.address && !set.memberEditOthers) throw fail("Your tribe leader has set it so only officers can remove other people's scans", 403);
-      if (req.method !== 'DELETE' && !set.memberAdd) throw fail('Your tribe leader has set it so only officers can add to the shared map', 403);
-    }
-    if (req.method === 'DELETE') {
-      const r = await env.DB.prepare('DELETE FROM sysdetail WHERE scope=? AND sys_key=?').bind(scope, k).run();
-      return { ok: true, removed: r.meta.changes };
-    }
-    const data = JSON.stringify(b.data || {});
-    if (data.length > 65536) throw fail('That system has too much detail to save (64 KB limit)', 413);
-    if (b.share && member && !set.memberScanDirect) {
-      const cur = await env.DB.prepare('SELECT updated FROM sysdetail WHERE scope=? AND sys_key=?').bind(scope, k).first();
-      const cnt = await env.DB.prepare('SELECT COUNT(*) AS n FROM sysprop WHERE scope=?').bind(scope).first();
-      if (cnt && cnt.n >= 500) throw fail('Too many scan suggestions are waiting: ask an officer to review them', 429);
-      await env.DB.prepare(`INSERT INTO sysprop (scope,sys_key,sys,data,base,by_addr,by_name,created) VALUES (?,?,?,?,?,?,?,?)
-        ON CONFLICT(scope,sys_key,by_addr) DO UPDATE SET sys=excluded.sys,data=excluded.data,base=excluded.base,by_name=excluded.by_name,created=excluded.created`)
-        .bind(scope, k, sys, data, cur ? cur.updated : null, me.address, me.character, now).run();
-      return { ok: true, pending: true, updated: now };
-    }
-    await roomFor(env, 'sysdetail', scope);
-    await env.DB.prepare(`INSERT INTO sysdetail (scope,sys_key,sys,data,by_addr,by_name,updated) VALUES (?,?,?,?,?,?,?)
-      ON CONFLICT(scope,sys_key) DO UPDATE SET sys=excluded.sys,data=excluded.data,by_addr=excluded.by_addr,by_name=excluded.by_name,updated=excluded.updated`)
-      .bind(scope, k, sys, data, me.address, me.character, now).run();
     return { ok: true, updated: now };
   }
   throw fail('Not found', 404);
