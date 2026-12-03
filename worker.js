@@ -61,6 +61,18 @@ export default {
         if (route === 'sysreview') return json(await sysReview(req, env, me), 200, cors);
         if (route === 'keys') return json(req.method === 'GET' ? await keysView(req, env, me) : await keysAction(req, env, me), 200, cors);
         if (route === 'rewrite') return json(await rewrite(req, env, me), 200, cors);
+        if (route === 'admin/sandbox-people') {
+          if (!isAdmin(env, me)) throw fail('Admins only', 403);
+          let gone = await sandboxGone(env);
+          if (req.method === 'POST') {
+            const b = await req.json().catch(() => ({})), id = 'sbx:' + String(b.id || '');
+            if (!SBX_PEOPLE.some(p => p[0] === id)) throw fail('Unknown player');
+            gone = b.inTribe ? gone.filter(g => g !== id) : [...new Set([...gone, id])];
+            await env.DB.prepare('INSERT INTO tribe_settings (cycle,tribe,json,updated) VALUES (?,?,?,?) ON CONFLICT(cycle,tribe) DO UPDATE SET json=excluded.json, updated=excluded.updated')
+              .bind(SBX_STATE, SANDBOX_TRIBE, JSON.stringify({ gone }), Date.now()).run();
+          }
+          return json({ ok: true, people: SBX_PEOPLE.map(([id, name]) => ({ id: id.slice(4), name, inTribe: !gone.includes(id) })) }, 200, cors);
+        }
         if (route === 'admin/sandbox-reset') { if (!me.sandbox) throw fail('Turn the sandbox on first', 400); return json(await sandboxReset(env, me), 200, cors); }
         return json(await admin(route.slice(6), req, url, env, me), 200, cors);
       }
@@ -119,14 +131,28 @@ function view(c) {
 }
 // Admin sandbox: with the header x-efp-sandbox: leader|officer|member, an admin acts inside a pretend tribe
 // (id 1, "Sandbox tribe") with made-up members and sample data, to try each role. Real tribes are never touched.
+// With x-efp-sandbox: as:<id> the admin acts AS one of the made-up players instead (their own pretend wallet,
+// private map, browser keys and real role in the sandbox tribe), to test joining, key hand-offs and leaving.
 const SANDBOX_TRIBE = 1, SANDBOX_PREV = 'sandbox-previous-cycle';
-const SBX_PEOPLE = [['sbx:lead', 'Sandbox Founder'], ['sbx:off', 'Sandbox Officer'], ['sbx:m1', 'Sandbox Member A'], ['sbx:m2', 'Sandbox Member B']];
+const SBX_PEOPLE = [['sbx:lead', 'Sandbox Founder'], ['sbx:off', 'Sandbox Officer'], ['sbx:m1', 'Sandbox Member A'], ['sbx:m2', 'Sandbox Member B'], ['sbx:new', 'Sandbox Newcomer']];
+const SBX_STATE = 'sandbox-state';   // tribe_settings row (tribe 1) listing made-up players who have left
+async function sandboxGone(env) {
+  try {   // (read before the tables are made on a brand-new database)
+    const r = await env.DB.prepare('SELECT json FROM tribe_settings WHERE cycle = ? AND tribe = ?').bind(SBX_STATE, SANDBOX_TRIBE).first();
+    return (r && JSON.parse(r.json).gone) || [];
+  } catch (e) { return []; }
+}
 const isAdmin = (env, me) => !!me && (env.ADMIN_ADDRS || '').toLowerCase().split(/[\s,]+/).includes(String(me.realAddress || me.address).toLowerCase());
 async function readSession(req, env) {
   const me = await readSession0(req, env);
   const sb = me && req.headers.get('x-efp-sandbox');
-  if (!me || !['leader', 'officer', 'member'].includes(sb) || !isAdmin(env, me)) return me;
-  return { ...me, realAddress: me.address, tribeId: SANDBOX_TRIBE, tribe: 'Sandbox tribe', scope: 'tribe:' + SANDBOX_TRIBE, shared: true, sandbox: sb };
+  if (!me || !sb || !isAdmin(env, me)) return me;
+  if (['leader', 'officer', 'member'].includes(sb)) return { ...me, realAddress: me.address, tribeId: SANDBOX_TRIBE, tribe: 'Sandbox tribe', scope: 'tribe:' + SANDBOX_TRIBE, shared: true, sandbox: sb };
+  const m = /^as:([a-z0-9]{1,8})$/.exec(sb), p = m && SBX_PEOPLE.find(x => x[0] === 'sbx:' + m[1]);
+  if (!p) return me;
+  const gone = (await sandboxGone(env)).includes(p[0]);   // a made-up player who left is in no shared tribe
+  return { ...me, realAddress: me.address, address: p[0], characterId: p[0], character: p[1], tribeId: gone ? null : SANDBOX_TRIBE,
+           tribe: gone ? 'No tribe (left the Sandbox tribe)' : 'Sandbox tribe', scope: gone ? 'private' : 'tribe:' + SANDBOX_TRIBE, shared: !gone, sandbox: sb, persona: p[0] };
 }
 async function sandboxSeed(env, me) {
   const t = 'tribe:' + SANDBOX_TRIBE, now = Date.now(), DB = env.DB;
@@ -137,12 +163,19 @@ async function sandboxSeed(env, me) {
     for (const [a, b, ly, who] of list) rows.push(DB.prepare('INSERT OR IGNORE INTO dist (scope,a_key,b_key,a,b,ly,by_addr,by_name,updated) VALUES (?,?,?,?,?,?,?,?,?)').bind(t + '@' + cy, a.toLowerCase(), b.toLowerCase(), a, b, ly, SBX_PEOPLE[who][0], SBX_PEOPLE[who][1], now));
   rows.push(DB.prepare('INSERT OR IGNORE INTO places (scope,label,sys,sys_key,ls,by_addr,by_name,updated) VALUES (?,?,?,?,?,?,?,?)').bind(t + '@' + me.cycle, 'Member A base', 'Sandbox B', 'sandbox b', 140, SBX_PEOPLE[2][0], SBX_PEOPLE[2][1], now));
   rows.push(DB.prepare('INSERT OR IGNORE INTO places (scope,label,sys,sys_key,ls,by_addr,by_name,updated) VALUES (?,?,?,?,?,?,?,?)').bind(t + '@' + SANDBOX_PREV, 'Old base', 'Old Sys 2', 'old sys 2', 60, SBX_PEOPLE[3][0], SBX_PEOPLE[3][1], now));
+  rows.push(DB.prepare('INSERT OR IGNORE INTO roles (cycle,tribe,char_id,name,role,by_name,updated) VALUES (?,?,?,?,?,?,?)').bind(me.cycle, SANDBOX_TRIBE, SBX_PEOPLE[1][0], SBX_PEOPLE[1][1], 'officer', 'sandbox', now));
   await DB.batch(rows);
 }
 async function sandboxReset(env, me) {
   const t = 'tribe:' + SANDBOX_TRIBE + '@%', DB = env.DB;
   await DB.batch([DB.prepare('DELETE FROM dist WHERE scope LIKE ?').bind(t), DB.prepare('DELETE FROM places WHERE scope LIKE ?').bind(t), DB.prepare('DELETE FROM sysdetail WHERE scope LIKE ?').bind(t), DB.prepare('DELETE FROM sysprop WHERE scope LIKE ?').bind(t), DB.prepare('DELETE FROM carry WHERE scope LIKE ?').bind(t), DB.prepare('DELETE FROM scope_keys WHERE scope LIKE ?').bind(t), DB.prepare('DELETE FROM keywraps WHERE kid NOT IN (SELECT kid FROM scope_keys)'),
     DB.prepare('DELETE FROM roles WHERE tribe = ?').bind(SANDBOX_TRIBE), DB.prepare('DELETE FROM tribe_settings WHERE tribe = ?').bind(SANDBOX_TRIBE)]);
+  // the made-up players' own data, browsers and keys go too
+  const pm = 'me:sbx:%';
+  await DB.batch([DB.prepare('DELETE FROM dist WHERE scope LIKE ?').bind(pm), DB.prepare('DELETE FROM places WHERE scope LIKE ?').bind(pm), DB.prepare('DELETE FROM sysdetail WHERE scope LIKE ?').bind(pm),
+    DB.prepare('DELETE FROM carry WHERE scope LIKE ?').bind(pm), DB.prepare('DELETE FROM scope_keys WHERE scope LIKE ?').bind(pm),
+    DB.prepare("DELETE FROM keywraps WHERE device IN (SELECT id FROM devices WHERE addr LIKE 'sbx:%')"), DB.prepare("DELETE FROM devices WHERE addr LIKE 'sbx:%'"),
+    DB.prepare('DELETE FROM keywraps WHERE kid NOT IN (SELECT kid FROM scope_keys)')]);
   await sandboxSeed(env, me);
   return { ok: true, reset: true };
 }
@@ -447,9 +480,21 @@ async function roster(env, cy, tribe) {
 async function tribeState(env, me, opts) {
   const cy = me.cycle, tribe = me.tribeId;
   if (me.sandbox) {
-    const ros = [[me.characterId, me.character + ' (you)'], ...SBX_PEOPLE].map(([id, name], i) => ({ character_id: id, name, first_at: new Date(Date.parse('2026-10-01T12:00:00Z') + i * 3600000).toISOString() }));
+    await sandboxSeed(env, me);   // sample data + starting roles, once
+    const gone = await sandboxGone(env);
+    const ros = [...(me.persona ? [] : [[me.characterId, me.character + ' (you)']]), ...SBX_PEOPLE.filter(p => !gone.includes(p[0]))]
+      .map(([id, name], i) => ({ character_id: id, name, first_at: id === 'sbx:new' ? new Date(Date.now() - 3600000).toISOString() : new Date(Date.parse('2026-10-01T12:00:00Z') + i * 3600000).toISOString() }));
     const roles = (await env.DB.prepare('SELECT char_id, name, role FROM roles WHERE cycle = ? AND tribe = ?').bind(cy, tribe).all()).results;
     const st = await env.DB.prepare('SELECT json FROM tribe_settings WHERE cycle = ? AND tribe = ?').bind(cy, tribe).first();
+    const settings = { ...DEFAULT_SETTINGS, ...(st ? JSON.parse(st.json) : {}) };
+    if (me.persona) {   // acting as a made-up player: the same rules as a real tribe
+      const inT = new Set(ros.map(r => r.character_id));
+      const lr = roles.find(r => r.role === 'leader' && inT.has(r.char_id));
+      const leader = lr ? { char_id: lr.char_id, name: lr.name, source: 'site' } : ros[0] ? { char_id: ros[0].character_id, name: ros[0].name, source: 'first' } : null;
+      const officers = roles.filter(r => r.role === 'officer' && inT.has(r.char_id) && (!leader || r.char_id !== leader.char_id));
+      const role = leader && leader.char_id === me.characterId ? 'leader' : officers.some(o => o.char_id === me.characterId) ? 'officer' : 'member';
+      return { role, leader, officers, roster: ros, settings, scanDone: true };
+    }
     const you = ros[0], fakeLead = ros[1];
     const leader = me.sandbox === 'leader' ? { char_id: you.character_id, name: you.name, source: 'site' } : { char_id: fakeLead.character_id, name: fakeLead.name, source: 'site' };
     let officers = roles.filter(r => r.role === 'officer' && r.char_id !== leader.char_id && r.char_id !== you.character_id);
@@ -495,7 +540,7 @@ async function tribeAction(req, env, me) {
     else await env.DB.prepare('DELETE FROM roles WHERE cycle = ? AND tribe = ? AND char_id = ?').bind(cy, tribe, r.character_id).run();
   } else if (b.action === 'handoff') {
     const r = who(String(b.id));
-    if (me.sandbox) return { ok: true, sandboxNote: `In a real tribe, ${r.name} would now be leader and you'd become an officer. (The sandbox keeps you in the view you picked: switch the sandbox to "officer" to see that side.)`, ...(await tribeView(env, me)) };
+    if (me.sandbox && !me.persona) return { ok: true, sandboxNote: `In a real tribe, ${r.name} would now be leader and you'd become an officer. (The sandbox keeps you in the view you picked: switch the sandbox to "officer" to see that side.)`, ...(await tribeView(env, me)) };
     if (r.character_id === me.characterId) throw fail('You are already the leader');
     await env.DB.prepare("UPDATE roles SET role = 'officer' WHERE cycle = ? AND tribe = ? AND role = 'leader'").bind(cy, tribe).run();
     await setRole(me.characterId, me.character, 'officer');     // the old leader stays on as an officer
@@ -545,7 +590,10 @@ async function myDevice(req, env, me) {
 // browsers allowed to hold a map's key: your own browsers for your map; tribemates' browsers for the tribe map
 async function eligible(env, me, scope, T) {
   if (scope.startsWith('me:')) return (await env.DB.prepare('SELECT id, pub FROM devices WHERE addr = ?').bind(scope.slice(3).split('@')[0]).all()).results;
-  if (me.sandbox) return (await env.DB.prepare('SELECT id, pub FROM devices WHERE addr = ?').bind(me.address).all()).results;
+  if (me.sandbox) {   // the sandbox tribe: your own browsers (in any sandbox view) + the made-up players still in it
+    const T2 = T || await tribeState(env, me), addrs = [me.realAddress || me.address, ...T2.roster.map(r => r.character_id).filter(id => id.startsWith('sbx:'))];
+    return (await env.DB.prepare(`SELECT id, pub FROM devices WHERE blocked IS NULL AND addr IN (${addrs.map(() => '?').join(',')})`).bind(...addrs).all()).results;
+  }
   const devs = (await env.DB.prepare('SELECT id, pub, char_id FROM devices WHERE tribe = ? AND blocked IS NULL').bind(me.tribeId).all()).results;
   const inT = new Set((T && T.roster || []).map(r => r.character_id));
   return devs.filter(d => !T || !T.scanDone || inT.has(d.char_id) || d.char_id === me.characterId);
@@ -570,6 +618,16 @@ async function keysView(req, env, me) {
     if (gone.length) {
       const tk = scopes.tribe.kids.map(k => k.kid);
       for (const g of gone) await DB.prepare(`DELETE FROM keywraps WHERE device = ? AND kid IN (${tk.map(() => '?').join(',')})`).bind(g.device, ...tk).run();
+      await DB.prepare('UPDATE scope_keys SET rotate = 1 WHERE scope = ? AND current = 1').bind(S.tribe).run();
+      scopes.tribe.rotate = true;
+    }
+  }
+  if (S.tribe && scopes.tribe.current && me.sandbox && T) {
+    const ok = new Set((await eligible(env, me, S.tribe, T)).map(d => d.id));
+    const holders = (await DB.prepare('SELECT device FROM keywraps WHERE kid = ?').bind(scopes.tribe.current).all()).results.filter(h => !ok.has(h.device));
+    if (holders.length) {
+      const tk = scopes.tribe.kids.map(k => k.kid);
+      for (const g of holders) await DB.prepare(`DELETE FROM keywraps WHERE device = ? AND kid IN (${tk.map(() => '?').join(',')})`).bind(g.device, ...tk).run();
       await DB.prepare('UPDATE scope_keys SET rotate = 1 WHERE scope = ? AND current = 1').bind(S.tribe).run();
       scopes.tribe.rotate = true;
     }
@@ -906,7 +964,7 @@ function corsHeaders(req, env) {
   const o = req.headers.get('Origin') || '';
   const ok = ['https://evefrontierplanner.com', 'https://www.evefrontierplanner.com',
               ...String(env.ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean)];
-  const h = { 'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS', 'Access-Control-Allow-Headers': 'content-type, authorization, x-efp-sandbox', 'Vary': 'Origin' };
+  const h = { 'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS', 'Access-Control-Allow-Headers': 'content-type, authorization, x-efp-sandbox, x-efp-device', 'Vary': 'Origin' };
   if (ok.includes(o)) h['Access-Control-Allow-Origin'] = o;
   return h;
 }
