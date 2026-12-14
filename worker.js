@@ -339,6 +339,8 @@ async function ensureTables(env) {
   await run('CREATE TABLE IF NOT EXISTS scope_keys (scope TEXT NOT NULL, kid TEXT NOT NULL, current INTEGER NOT NULL DEFAULT 0, chk TEXT, by_name TEXT, created INTEGER, rotate INTEGER DEFAULT 0, PRIMARY KEY(scope, kid))');
   await run('CREATE TABLE IF NOT EXISTS keywraps (kid TEXT NOT NULL, device TEXT NOT NULL, wrap TEXT NOT NULL, by_device TEXT, created INTEGER, PRIMARY KEY(kid, device))');
   await run('CREATE INDEX IF NOT EXISTS kw_dev ON keywraps(device)');
+  // a recovery phrase: a key pair kept only as a copy locked with the owner's phrase; it gets map keys like any browser
+  await run('CREATE TABLE IF NOT EXISTS recovery (addr TEXT PRIMARY KEY, device TEXT NOT NULL, salt TEXT NOT NULL, blob TEXT NOT NULL, updated INTEGER)');
   for (const t of ['dist', 'places', 'sysdetail', 'sysprop']) { await run(`ALTER TABLE ${t} ADD COLUMN kid TEXT`); await run(`ALTER TABLE ${t} ADD COLUMN enc TEXT`); }
   await run('CREATE TABLE IF NOT EXISTS tribe_moves (character_id TEXT NOT NULL, name TEXT, tribe_from INTEGER, tribe_to INTEGER NOT NULL, at TEXT NOT NULL, how TEXT NOT NULL, tx TEXT NOT NULL, UNIQUE(tx, character_id))');
   await run('CREATE TABLE IF NOT EXISTS chain_scan (k TEXT PRIMARY KEY, cursor TEXT, done INTEGER, first_at TEXT, last_at TEXT, rows INTEGER, updated INTEGER)');
@@ -492,6 +494,7 @@ async function tribeAction(req, env, me) {
 //  - any browser that already holds a key passes it on to tribemates' new browsers automatically (grants);
 //    the server only decides who is allowed, from the tribe membership on the chain
 //  - when someone leaves the tribe (or a browser is removed) the tribe gets a new key and the map is re-locked with it
+const LOST_DAYS = 7, RECOVERY_LABEL = 'Recovery phrase';
 const KID_RE = /^[0-9a-f]{16}$/, K_RE = /^[0-9a-f]{32}$/, DEV_RE = /^[0-9a-f]{32}$/, ENC_RE = /^e1\.([0-9a-f]{16})\.[A-Za-z0-9+/]+={0,2}$/;
 function sealed(b, max) {   // max 0: only the lookup code (deleting)
   const k = String(b.k || '');
@@ -533,6 +536,8 @@ async function keysView(req, env, me) {
   const dev = await myDevice(req, env, me), now = Date.now(), DB = env.DB;
   if (dev) await DB.prepare(me.sandbox ? 'UPDATE devices SET seen = ? WHERE id = ?' : 'UPDATE devices SET seen = ?, tribe = ?, char_id = ?, name = ? WHERE id = ?')
     .bind(...(me.sandbox ? [now, dev.id] : [now, me.tribeId || null, me.characterId, me.character, dev.id])).run();
+  const rec = await DB.prepare('SELECT device, updated FROM recovery WHERE addr = ?').bind(me.address).first().catch(() => null);
+  if (rec && !me.sandbox) await DB.prepare('UPDATE devices SET seen = ?, tribe = ?, char_id = ?, name = ? WHERE id = ?').bind(now, me.tribeId || null, me.characterId, me.character, rec.device).run();
   const S = await myScopes(env, me), T = me.shared ? await tribeState(env, me) : null, boss = !!T && T.role !== 'member';
   const scopes = {}, allKids = [];
   for (const [w, sc] of Object.entries(S)) {
@@ -563,6 +568,16 @@ async function keysView(req, env, me) {
       scopes.tribe.rotate = true;
     }
   }
+  // how many browsers can open each map, and whether any of them has been seen lately (a key on lost browsers only can be started fresh)
+  for (const [w, s] of Object.entries(scopes)) {
+    if (!s || !s.current) continue;
+    const hs = (await DB.prepare('SELECT d.seen, d.addr, d.label FROM keywraps k JOIN devices d ON d.id = k.device WHERE k.kid = ? AND d.blocked IS NULL').bind(s.current).all()).results;
+    const recent = hs.filter(x => now - (x.seen || 0) < LOST_DAYS * 864e5);
+    s.copies = hs.length; s.recovery = hs.some(x => x.label === RECOVERY_LABEL && x.addr === me.address);
+    s.lastSeen = hs.reduce((m, x) => Math.max(m, x.seen || 0), 0) || null;
+    s.entries = (await DB.prepare('SELECT (SELECT COUNT(*) FROM dist WHERE scope = ?1 AND kid = ?2) + (SELECT COUNT(*) FROM places WHERE scope = ?1 AND kid = ?2) + (SELECT COUNT(*) FROM sysdetail WHERE scope = ?1 AND kid = ?2) + (SELECT COUNT(*) FROM sysprop WHERE scope = ?1 AND kid = ?2) AS n').bind(S[w], s.current).first()).n;
+    s.canRestart = w === 'me' ? true : (boss && !recent.length);
+  }
   const wraps = dev && allKids.length ? (await DB.prepare(`SELECT kid, wrap FROM keywraps WHERE device = ? AND kid IN (${allKids.map(() => '?').join(',')})`).bind(dev.id, ...allKids).all()).results : [];
   const held = new Set(wraps.map(w => w.kid)), grants = [], seen = new Set();
   // browsers waiting for a key that this browser holds: it locks a copy for each of them
@@ -582,7 +597,7 @@ async function keysView(req, env, me) {
   const rotate = boss && !!(scopes.tribe && scopes.tribe.rotate);
   // the browsers a new tribe key must be locked for
   const rotateTo = rotate ? (await eligible(env, me, S.tribe, T)).map(d => ({ device: d.id, pub: d.pub })) : undefined;
-  return { ok: true, device: dev ? dev.id : null, role: T ? T.role : null, scopes, wraps, grants, rotate, rotateTo, holders, devices: mine };
+  return { ok: true, device: dev ? dev.id : null, role: T ? T.role : null, scopes, wraps, grants, rotate, rotateTo, holders, devices: mine.filter(d => d.label !== RECOVERY_LABEL), recovery: rec ? { set: true, updated: rec.updated } : null };
 }
 async function keysAction(req, env, me) {
   const b = await req.json().catch(() => ({})), now = Date.now(), DB = env.DB;
@@ -626,6 +641,34 @@ async function keysAction(req, env, me) {
       for (const sc of inScopes) { if (ok) break; elig[sc] = elig[sc] || new Set((await eligible(env, me, sc, T)).map(d => d.id)); ok = elig[sc].has(to); }
       if (ok) await DB.prepare('INSERT OR IGNORE INTO keywraps (kid, device, wrap, by_device, created) VALUES (?,?,?,?,?)').bind(kid, to, w.wrap, dev.id, now).run();
     }
+  } else if (b.action === 'restart') {   // nobody can open this map any more (its browsers are lost): retire the key so a new one can be made
+    const scope = scopeOf(b.which), cur = await currentKid(env, scope);
+    if (!cur) throw fail('There is no key to replace');
+    if (await DB.prepare('SELECT 1 AS x FROM keywraps WHERE kid = ? AND device = ?').bind(cur, dev.id).first()) throw fail('This browser can already open that map');
+    if (b.which === 'tribe') {
+      if (!boss) throw fail('Only officers and the leader can start the tribe map fresh', 403);
+      const live = await DB.prepare('SELECT COUNT(*) AS n FROM keywraps k JOIN devices d ON d.id = k.device WHERE k.kid = ? AND d.blocked IS NULL AND d.seen > ?').bind(cur, now - LOST_DAYS * 864e5).first();
+      if (live && live.n) throw fail(`A browser that can open your tribe's map was used in the last ${LOST_DAYS} days: it unlocks this one when it next opens the planner`, 409);
+    }
+    await DB.prepare('UPDATE scope_keys SET current = 0, rotate = 0 WHERE scope = ? AND kid = ?').bind(scope, cur).run();
+  } else if (b.action === 'recovery-set') {   // a new recovery phrase (replaces the old one)
+    const id = String(b.device || ''), pub = String(b.pub || ''), salt = String(b.salt || ''), blob = String(b.blob || '');
+    let pk; try { pk = b64d(pub) } catch (e) {}
+    if (!DEV_RE.test(id) || !pk || pk.length !== 65 || pk[0] !== 4 || !/^[A-Za-z0-9+/]{20,40}={0,2}$/.test(salt) || !/^[A-Za-z0-9+/]{100,600}={0,2}$/.test(blob)) throw fail('Bad recovery data');
+    if (await DB.prepare('SELECT 1 AS x FROM devices WHERE id = ?').bind(id).first()) throw fail('Try again', 409);
+    const old = await DB.prepare('SELECT device FROM recovery WHERE addr = ?').bind(me.address).first();
+    await DB.batch([...(old ? [DB.prepare('DELETE FROM keywraps WHERE device = ?').bind(old.device), DB.prepare('DELETE FROM devices WHERE id = ?').bind(old.device)] : []),
+      DB.prepare('INSERT INTO devices (id, addr, char_id, name, tribe, label, pub, created, seen) VALUES (?,?,?,?,?,?,?,?,?)').bind(id, me.address, me.characterId, me.character, me.sandbox ? null : (me.tribeId || null), RECOVERY_LABEL, pub, now, now),
+      DB.prepare('INSERT OR REPLACE INTO recovery (addr, device, salt, blob, updated) VALUES (?,?,?,?,?)').bind(me.address, id, salt, blob, now)]);
+  } else if (b.action === 'recovery-get') {   // the locked copy (only its owner can fetch it; it opens only with the phrase)
+    const r = await DB.prepare('SELECT device, salt, blob FROM recovery WHERE addr = ?').bind(me.address).first();
+    if (!r) throw fail('You have no recovery phrase set', 404);
+    const kids = Object.values(S).filter(Boolean);
+    const wraps = kids.length ? (await DB.prepare(`SELECT k.kid, k.wrap FROM keywraps k JOIN scope_keys s ON s.kid = k.kid WHERE k.device = ? AND s.scope IN (${kids.map(() => '?').join(',')})`).bind(r.device, ...kids).all()).results : [];
+    return { ok: true, recovery: { device: r.device, salt: r.salt, blob: r.blob, wraps } };
+  } else if (b.action === 'recovery-drop') {
+    const old = await DB.prepare('SELECT device FROM recovery WHERE addr = ?').bind(me.address).first();
+    if (old) await DB.batch([DB.prepare('DELETE FROM keywraps WHERE device = ?').bind(old.device), DB.prepare('DELETE FROM devices WHERE id = ?').bind(old.device), DB.prepare('DELETE FROM recovery WHERE addr = ?').bind(me.address)]);
   } else if (b.action === 'drop') {   // a copy that didn't open (so another browser can pass on a good one)
     await DB.prepare('DELETE FROM keywraps WHERE kid = ? AND device = ?').bind(String(b.kid || ''), dev.id).run();
   } else if (b.action === 'rotate') {   // officers and the leader: a new tribe key, locked for every tribemate's browser
