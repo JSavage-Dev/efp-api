@@ -51,7 +51,7 @@ export default {
         await ensureTables(env);
         return json(await space(route, req, env, me, url), 200, cors);
       }
-      if (['tribe', 'carry', 'sysreview', 'keys', 'rewrite'].includes(route) || route.startsWith('admin/')) {
+      if (['tribe', 'carry', 'sysreview', 'keys', 'rewrite', 'trash'].includes(route) || route.startsWith('admin/')) {
         const me = await readSession(req, env);
         if (!me) return json({ ok: false, error: 'Please sign in again' }, 401, cors);
         if (!env.DB) throw fail('Server has no database connected (binding DB)', 500);
@@ -61,6 +61,7 @@ export default {
         if (route === 'sysreview') return json(await sysReview(req, env, me), 200, cors);
         if (route === 'keys') return json(req.method === 'GET' ? await keysView(req, env, me) : await keysAction(req, env, me), 200, cors);
         if (route === 'rewrite') return json(await rewrite(req, env, me), 200, cors);
+        if (route === 'trash') return json(await trashRoute(req, env, me), 200, cors);
         if (route === 'admin/sandbox-people') {
           if (!isAdmin(env, me)) throw fail('Admins only', 403);
           let gone = await sandboxGone(env);
@@ -168,6 +169,7 @@ async function sandboxSeed(env, me) {
 }
 async function sandboxReset(env, me) {
   const t = 'tribe:' + SANDBOX_TRIBE + '@%', DB = env.DB;
+  await DB.prepare('DELETE FROM trash WHERE scope LIKE ?').bind(t).run().catch(() => {});
   await DB.batch([DB.prepare('DELETE FROM dist WHERE scope LIKE ?').bind(t), DB.prepare('DELETE FROM places WHERE scope LIKE ?').bind(t), DB.prepare('DELETE FROM sysdetail WHERE scope LIKE ?').bind(t), DB.prepare('DELETE FROM sysprop WHERE scope LIKE ?').bind(t), DB.prepare('DELETE FROM carry WHERE scope LIKE ?').bind(t), DB.prepare('DELETE FROM scope_keys WHERE scope LIKE ?').bind(t), DB.prepare('DELETE FROM keywraps WHERE kid NOT IN (SELECT kid FROM scope_keys)'),
     DB.prepare('DELETE FROM roles WHERE tribe = ?').bind(SANDBOX_TRIBE), DB.prepare('DELETE FROM tribe_settings WHERE tribe = ?').bind(SANDBOX_TRIBE)]);
   // the made-up players' own data, browsers and keys go too
@@ -239,8 +241,10 @@ async function space(route, req, env, me, url) {
   // server can't turn it back into the name), enc = the locked contents. Only the tribe's browsers hold the key.
   const s = sealed(b, req.method === 'DELETE' ? 0 : route === 'sys' ? 98304 : 2048);
   if (s.kid && s.kid !== await currentKid(env, scope)) throw fail('Your map key changed: reload the page and try again', 409);
+  const bin = (tbl, what) => b.share ? binIt(env, me, tbl, scope, s.k, what, now) : null;
   if (route === 'dist') {
     await guard('dist', "scope=? AND a_key=? AND b_key=''", [scope, s.k]);
+    await bin('dist', req.method === 'DELETE' ? 'removed' : 'changed');
     if (req.method === 'DELETE') {
       const r = await env.DB.prepare("DELETE FROM dist WHERE scope=? AND a_key=? AND b_key=''").bind(scope, s.k).run();
       return { ok: true, removed: r.meta.changes };
@@ -253,6 +257,7 @@ async function space(route, req, env, me, url) {
   }
   if (route === 'place') {
     await guard('places', 'scope=? AND by_addr=? AND label=?', [scope, me.address, s.k]);
+    await bin('places', req.method === 'DELETE' ? 'removed' : 'changed');
     if (req.method === 'DELETE') {
       const r = await env.DB.prepare('DELETE FROM places WHERE scope=? AND by_addr=? AND label=?').bind(scope, me.address, s.k).run();
       return { ok: true, removed: r.meta.changes };
@@ -271,6 +276,7 @@ async function space(route, req, env, me, url) {
       if (req.method === 'DELETE' && ex && ex.by_addr !== me.address && !set.memberEditOthers) throw fail("Your tribe leader has set it so only officers can remove other people's scans", 403);
       if (req.method !== 'DELETE' && !set.memberAdd) throw fail('Your tribe leader has set it so only officers can add to the shared map', 403);
     }
+    if (req.method === 'DELETE' || !(b.share && member && !set.memberScanDirect)) await bin('sysdetail', req.method === 'DELETE' ? 'removed' : 'changed');
     if (req.method === 'DELETE') {
       const r = await env.DB.prepare('DELETE FROM sysdetail WHERE scope=? AND sys_key=?').bind(scope, k).run();
       return { ok: true, removed: r.meta.changes };
@@ -291,6 +297,43 @@ async function space(route, req, env, me, url) {
     return { ok: true, updated: now };
   }
   throw fail('Not found', 404);
+}
+
+// ---- the 30-day bin for the tribe map
+const BIN = { dist: { key: "a_key = ? AND b_key = ''", kcol: 'a_key', by: false }, places: { key: 'by_addr = ? AND label = ?', kcol: 'label', by: true }, sysdetail: { key: 'sys_key = ?', kcol: 'sys_key', by: false } };
+const BIN_DAYS = 30;
+async function binIt(env, me, tbl, scope, k, what, now) {
+  const t = BIN[tbl], DB = env.DB;
+  const old = await DB.prepare(`SELECT kid, enc, by_addr, by_name, updated FROM ${tbl} WHERE scope = ? AND ${t.key}`).bind(scope, ...(t.by ? [me.address, k] : [k])).first();
+  if (!old || !old.enc) return;
+  // a run of saves counts as one change: only the version from before it is kept
+  if (what === 'changed' && now - (old.updated || 0) < 3600e3) return;
+  await DB.batch([DB.prepare('INSERT INTO trash (tbl, scope, k, kid, enc, by_addr, by_name, updated, what, gone_by, gone_name, at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)')
+      .bind(tbl, scope, k, old.kid, old.enc, old.by_addr, old.by_name, old.updated, what, me.address, me.character, now),
+    DB.prepare('DELETE FROM trash WHERE at < ?').bind(now - BIN_DAYS * 864e5),
+    DB.prepare('DELETE FROM trash WHERE scope = ? AND id NOT IN (SELECT id FROM trash WHERE scope = ? ORDER BY at DESC LIMIT 2000)').bind(scope, scope)]);
+}
+async function trashRoute(req, env, me) {
+  if (!me.shared) throw fail('Starter tribes have no shared map', 403);
+  const T = await tribeState(env, me);
+  if (T.role === 'member') throw fail('Only officers and the leader can see removed entries', 403);
+  const scope = 'tribe:' + me.tribeId + '@' + me.cycle, DB = env.DB, now = Date.now();
+  if (req.method === 'POST') {
+    const b = await req.json().catch(() => ({}));
+    const r = await DB.prepare('SELECT * FROM trash WHERE id = ? AND scope = ?').bind(Number(b.id) || 0, scope).first();
+    if (!r) throw fail('That entry is no longer in the bin', 404);
+    if (b.action !== 'forget') {
+      if (r.tbl === 'dist') await DB.prepare(`INSERT INTO dist (scope,a_key,b_key,a,b,ly,kid,enc,by_addr,by_name,updated) VALUES (?,?,'','','',0,?,?,?,?,?)
+        ON CONFLICT(scope,a_key,b_key) DO UPDATE SET kid=excluded.kid,enc=excluded.enc,by_addr=excluded.by_addr,by_name=excluded.by_name,updated=excluded.updated`).bind(scope, r.k, r.kid, r.enc, r.by_addr, r.by_name, now).run();
+      else if (r.tbl === 'places') await DB.prepare(`INSERT INTO places (scope,label,sys,sys_key,ls,kid,enc,by_addr,by_name,updated) VALUES (?,?,'','',NULL,?,?,?,?,?)
+        ON CONFLICT(scope,by_addr,label) DO UPDATE SET kid=excluded.kid,enc=excluded.enc,by_name=excluded.by_name,updated=excluded.updated`).bind(scope, r.k, r.kid, r.enc, r.by_addr, r.by_name, now).run();
+      else await DB.prepare(`INSERT INTO sysdetail (scope,sys_key,sys,data,kid,enc,by_addr,by_name,updated) VALUES (?,?,'','',?,?,?,?,?)
+        ON CONFLICT(scope,sys_key) DO UPDATE SET sys='',data='',kid=excluded.kid,enc=excluded.enc,by_addr=excluded.by_addr,by_name=excluded.by_name,updated=excluded.updated`).bind(scope, r.k, r.kid, r.enc, r.by_addr, r.by_name, now).run();
+    }
+    await DB.prepare('DELETE FROM trash WHERE id = ?').bind(r.id).run();
+  }
+  const rows = (await DB.prepare('SELECT id, tbl, kid, enc, by_name, updated, what, gone_name, at FROM trash WHERE scope = ? AND at > ? ORDER BY at DESC LIMIT 300').bind(scope, now - BIN_DAYS * 864e5).all()).results;
+  return { ok: true, days: BIN_DAYS, items: rows };
 }
 
 // officers and the leader approve (publish, credited to the member) or reject a suggested scan
@@ -340,6 +383,9 @@ async function ensureTables(env) {
   await run('CREATE TABLE IF NOT EXISTS keywraps (kid TEXT NOT NULL, device TEXT NOT NULL, wrap TEXT NOT NULL, by_device TEXT, created INTEGER, PRIMARY KEY(kid, device))');
   await run('CREATE INDEX IF NOT EXISTS kw_dev ON keywraps(device)');
   // a recovery phrase: a key pair kept only as a copy locked with the owner's phrase; it gets map keys like any browser
+  // removed or overwritten tribe entries, kept 30 days (still locked) so officers can undo spite or mistakes
+  await run('CREATE TABLE IF NOT EXISTS trash (id INTEGER PRIMARY KEY AUTOINCREMENT, tbl TEXT NOT NULL, scope TEXT NOT NULL, k TEXT NOT NULL, kid TEXT, enc TEXT, by_addr TEXT, by_name TEXT, updated INTEGER, what TEXT NOT NULL, gone_by TEXT, gone_name TEXT, at INTEGER NOT NULL)');
+  await run('CREATE INDEX IF NOT EXISTS trash_scope ON trash(scope, at)');
   await run('CREATE TABLE IF NOT EXISTS recovery (addr TEXT PRIMARY KEY, device TEXT NOT NULL, salt TEXT NOT NULL, blob TEXT NOT NULL, updated INTEGER)');
   for (const t of ['dist', 'places', 'sysdetail', 'sysprop']) { await run(`ALTER TABLE ${t} ADD COLUMN kid TEXT`); await run(`ALTER TABLE ${t} ADD COLUMN enc TEXT`); }
   await run('CREATE TABLE IF NOT EXISTS tribe_moves (character_id TEXT NOT NULL, name TEXT, tribe_from INTEGER, tribe_to INTEGER NOT NULL, at TEXT NOT NULL, how TEXT NOT NULL, tx TEXT NOT NULL, UNIQUE(tx, character_id))');
@@ -732,7 +778,7 @@ async function dropOldKeys(env, scopes) {
   const DB = env.DB;
   for (const sc of scopes) {
     for (const { kid } of (await DB.prepare('SELECT kid FROM scope_keys WHERE scope = ? AND current = 0').bind(sc).all()).results) {
-      const n = await DB.prepare('SELECT (SELECT COUNT(*) FROM dist WHERE scope = ?1 AND kid = ?2) + (SELECT COUNT(*) FROM places WHERE scope = ?1 AND kid = ?2) + (SELECT COUNT(*) FROM sysdetail WHERE scope = ?1 AND kid = ?2) + (SELECT COUNT(*) FROM sysprop WHERE scope = ?1 AND kid = ?2) AS n').bind(sc, kid).first();
+      const n = await DB.prepare('SELECT (SELECT COUNT(*) FROM dist WHERE scope = ?1 AND kid = ?2) + (SELECT COUNT(*) FROM places WHERE scope = ?1 AND kid = ?2) + (SELECT COUNT(*) FROM sysdetail WHERE scope = ?1 AND kid = ?2) + (SELECT COUNT(*) FROM sysprop WHERE scope = ?1 AND kid = ?2) + (SELECT COUNT(*) FROM trash WHERE scope = ?1 AND kid = ?2) AS n').bind(sc, kid).first();
       if (n && n.n) continue;
       await DB.prepare('DELETE FROM scope_keys WHERE scope = ? AND kid = ?').bind(sc, kid).run();
       if (!await DB.prepare('SELECT 1 AS x FROM scope_keys WHERE kid = ?').bind(kid).first()) await DB.prepare('DELETE FROM keywraps WHERE kid = ?').bind(kid).run();
