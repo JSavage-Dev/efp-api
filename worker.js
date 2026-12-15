@@ -107,7 +107,7 @@ async function login(req, env) {
   await verifyPersonalMessage(msgBytes, b.signature, address, env);
   const who = await lookupCharacter(address, env);
   const scope = who.tribeId && who.tribeId >= PLAYER_TRIBE_MIN ? 'tribe:' + who.tribeId : 'private';
-  if (env.DB) { await ensureTables(env); await env.DB.prepare('INSERT OR IGNORE INTO cycles (pkg, first_seen) VALUES (?, ?)').bind(who.cycle, Date.now()).run(); }
+  if (env.DB) { await ensureTables(env); await noteCycle(env, who); }
   const claims = { a: address, c: who.characterId, n: who.name, t: who.tribeId, tn: who.tribeName, s: scope, cy: who.cycle,
                    si: Date.now(), exp: Date.now() + SESSION_HOURS * 3600000 };
   return { ok: true, token: await signToken(claims, env.SESSION_SECRET), ...view(claims) };
@@ -121,6 +121,7 @@ async function renew(req, env, lookup = lookupCharacter) {
   if (!c || !c.si || !c.cy || Date.now() - c.si > RENEW_DAYS * 86400000) throw fail('Please sign in again with EVE Vault', 401);
   const who = await lookup(c.a, env);
   if (!who || !who.characterId) throw fail('Please sign in again with EVE Vault', 401);
+  if (env.DB && who.kind) { await ensureTables(env); await noteCycle(env, who); }
   const scope = who.tribeId && who.tribeId >= PLAYER_TRIBE_MIN ? 'tribe:' + who.tribeId : 'private';
   const claims = { a: c.a, c: who.characterId, n: who.name, t: who.tribeId, tn: who.tribeName, s: scope, cy: who.cycle,
                    si: c.si, exp: Date.now() + SESSION_HOURS * 3600000 };
@@ -367,6 +368,7 @@ async function ensureTables(env) {
   if (TABLES_OK) return;
   const DB = env.DB, run = sql => DB.prepare(sql).run().catch(() => null);
   await run('CREATE TABLE IF NOT EXISTS cycles (pkg TEXT PRIMARY KEY, first_seen INTEGER NOT NULL, label TEXT)');
+  await run('ALTER TABLE cycles ADD COLUMN kind TEXT');   // how the chain is read: character (Cycle 7) or identity (Cycle 8+)
   await run('CREATE TABLE IF NOT EXISTS roles (cycle TEXT NOT NULL, tribe INTEGER NOT NULL, char_id TEXT NOT NULL, name TEXT, role TEXT NOT NULL, by_name TEXT, updated INTEGER, UNIQUE(cycle, tribe, char_id))');
   await run('CREATE TABLE IF NOT EXISTS tribe_settings (cycle TEXT NOT NULL, tribe INTEGER NOT NULL, json TEXT NOT NULL, updated INTEGER, UNIQUE(cycle, tribe))');
   await run('CREATE TABLE IF NOT EXISTS carry (scope TEXT PRIMARY KEY, choice TEXT NOT NULL, by_name TEXT, updated INTEGER)');
@@ -484,6 +486,7 @@ async function tribeState(env, me, opts) {
   const sc = await env.DB.prepare("SELECT MIN(done) AS done, MIN(updated) AS upd FROM chain_scan WHERE k IN (?, ?)").bind('created:' + cy, 'moved:' + cy).first();
   if (!sc || sc.upd == null || !sc.done || Date.now() - sc.upd > 600000 || (opts && opts.fresh)) { try { await scanHistory(env, cy, opts && opts.fresh ? 18 : 6); } catch (e) { /* use what we have */ } }
   const scanDone = !!(await env.DB.prepare("SELECT MIN(done) AS d FROM chain_scan WHERE k IN (?, ?)").bind('created:' + cy, 'moved:' + cy).first() || {}).d;
+  if (me.character) await env.DB.prepare('UPDATE tribe_moves SET name = ? WHERE pkg = ? AND character_id = ? AND name IS NULL').bind(me.character, cy, me.characterId).run().catch(() => {});
   const ros = await roster(env, cy, tribe), inT = new Set(ros.map(r => r.character_id));
   const roles = (await env.DB.prepare('SELECT char_id, name, role FROM roles WHERE cycle = ? AND tribe = ?').bind(cy, tribe).all()).results;
   // a role only counts while that character is still in the tribe (or the history isn't fully read yet)
@@ -852,32 +855,63 @@ async function verifyZkLogin(msgBytes, sigB64, address, env) {
 }
 
 // ---------------------------------------------------------------- who is this (Sui: wallet -> PlayerProfile -> Character)
+// Cycle 8+ (entity model): the wallet holds a soulbound AccessCap pointing at its character Entity; the entity's
+// Identity component holds the tribe and the owning wallet. Cycle 7: a PlayerProfile object pointing at a Character.
+// The newest model found wins; a wallet with only Cycle 7 objects still signs in as before.
+const hex64 = a => '0x' + String(a || '').toLowerCase().replace(/^0x/, '').padStart(64, '0');
+async function readEntity(env, id) {
+  const d = await gql(env, `query($id:SuiAddress!){object(address:$id){dynamicFields(first:50){nodes{value{__typename ... on MoveValue{type{repr} json}}}}}}`, { id });
+  const out = { id };
+  for (const n of (d.object && d.object.dynamicFields && d.object.dynamicFields.nodes) || []) {
+    const v = n.value, t = (v && v.type && v.type.repr) || '', j = v && v.json, inner = j && (j.inner || j);
+    const m = t.match(/::component::Component<(0x[0-9a-fA-F]+)::identity::Identity>/);
+    if (m && inner) { out.identity = inner; out.pkg = hex64(m[1]); }
+    if (/::metadata::Metadata>/.test(t) && inner && inner.name) out.name = inner.name;
+  }
+  return out;
+}
+async function tribeNameOf(env, tribeId) {
+  if (!tribeId) return null;
+  if (STARTER_TRIBES[tribeId]) return STARTER_TRIBES[tribeId];
+  try {
+    const r = await fetch((env.WORLD_API || 'https://world-api-stillness.live.pub.evefrontier.com') + '/v2/tribes/' + tribeId);
+    if (r.ok) { const t = await r.json(); if (t.name) return t.name + (t.nameShort ? ' [' + t.nameShort + ']' : ''); }
+  } catch (e) { /* name is only for display */ }
+  return 'Tribe ' + tribeId;
+}
 async function lookupCharacter(address, env) {
   const q = `query($o:SuiAddress!,$after:String){address(address:$o){objects(first:50,after:$after){pageInfo{hasNextPage endCursor}nodes{contents{type{repr}json}}}}}`;
   let after = null, prof = null;
-  for (let i = 0; i < 10 && !prof; i++) {
+  const caps = [];
+  for (let i = 0; i < 10; i++) {
     const d = await gql(env, q, { o: address, after });
     const conn = d.address && d.address.objects;
     if (!conn) break;
-    prof = conn.nodes.find(n => n.contents && n.contents.type.repr.endsWith('::character::PlayerProfile'));
+    for (const n of conn.nodes) {
+      const t = (n.contents && n.contents.type && n.contents.type.repr) || '';
+      if (t.endsWith('::character::PlayerProfile') && !prof) prof = n;
+      else if (t.endsWith('::access_cap::AccessCap') && n.contents.json && n.contents.json.entity) caps.push(n.contents.json);
+    }
     if (!conn.pageInfo.hasNextPage) break;
     after = conn.pageInfo.endCursor;
   }
-  if (!prof) throw fail('No EVE Frontier character found for this wallet');
-  const cid = prof.contents.json.character_id;
-  const d = await gql(env, `query($id:SuiAddress!){object(address:$id){asMoveObject{contents{type{repr} json}}}}`, { id: cid });
-  const cc = d.object && d.object.asMoveObject && d.object.asMoveObject.contents, ch = cc && cc.json;
-  const cycle = (cc && cc.type && cc.type.repr || '').split('::')[0] || LEGACY_CYCLE;
-  if (!ch) throw fail('Could not read your character');
-  const tribeId = Number(ch.tribe_id) || null;
-  let tribeName = STARTER_TRIBES[tribeId] || null;
-  if (!tribeName && tribeId) {
-    try {
-      const r = await fetch((env.WORLD_API || 'https://world-api-stillness.live.pub.evefrontier.com') + '/v2/tribes/' + tribeId);
-      if (r.ok) { const t = await r.json(); tribeName = t.name ? t.name + (t.nameShort ? ' [' + t.nameShort + ']' : '') : null; }
-    } catch (e) { /* name is only for display */ }
+  // Cycle 8+: the character's own pass is the non-transferable one; check a few in case
+  let c8 = null;
+  for (const cap of [...caps.filter(c => !c.transferable), ...caps.filter(c => c.transferable)].slice(0, 6)) {
+    try { const e = await readEntity(env, cap.entity); if (e.identity && hex64(e.identity.owner) === hex64(address)) { c8 = e; break; } } catch (e) { /* try the next */ }
   }
-  return { characterId: cid, cycle, name: ch.metadata && ch.metadata.name || 'Unknown', tribeId, tribeName: tribeName || (tribeId ? 'Tribe ' + tribeId : null) };
+  let legacy = null;
+  if (prof) {
+    try {
+      const cid = prof.contents.json.character_id;
+      const d = await gql(env, `query($id:SuiAddress!){object(address:$id){asMoveObject{contents{type{repr} json}}}}`, { id: cid });
+      const cc = d.object && d.object.asMoveObject && d.object.asMoveObject.contents, ch = cc && cc.json;
+      if (ch) legacy = { characterId: cid, cycle: (cc.type.repr || '').split('::')[0] || LEGACY_CYCLE, kind: 'character', name: ch.metadata && ch.metadata.name || 'Unknown', tribeId: Number(ch.tribe_id) || null };
+    } catch (e) { if (!c8) throw e; }
+  }
+  const who = c8 ? { characterId: hex64(c8.id), cycle: c8.pkg, kind: 'identity', name: c8.name || (legacy && legacy.name) || 'Unknown', tribeId: Number(c8.identity.tribe_id) || null } : legacy;
+  if (!who) throw fail('No EVE Frontier character found for this wallet');
+  return { ...who, tribeName: await tribeNameOf(env, who.tribeId) };
 }
 async function gql(env, query, variables) {
   const r = await fetch(env.SUI_GRAPHQL || 'https://graphql.testnet.sui.io/graphql', {
@@ -892,8 +926,26 @@ async function gql(env, query, variables) {
 // Each call reads a few more pages of that history (oldest first) into D1, so it fills in over several calls.
 // Note: Sui's index only keeps filtered history for a rolling window (about 90 days), so very old founding may be out of reach.
 const SCAN_PAGES = 18;   // GraphQL pages per call (Cloudflare limits outgoing requests per call)
+async function noteCycle(env, who) {
+  await env.DB.prepare('INSERT INTO cycles (pkg, first_seen, kind) VALUES (?, ?, ?) ON CONFLICT(pkg) DO UPDATE SET kind = excluded.kind').bind(who.cycle, Date.now(), who.kind || 'character').run();
+}
+async function cycleKind(env, pkg) {
+  const r = await env.DB.prepare('SELECT kind FROM cycles WHERE pkg = ?').bind(pkg).first().catch(() => null);
+  return (r && r.kind) || 'character';
+}
 async function scanHistory(env, pkg, pages) {
   let budget = pages;
+  if (await cycleKind(env, pkg) === 'identity') {
+    // Cycle 8+: identity::CharacterCreated (new characters) and identity::CharacterUpdated (tribe changes, the new tribe only)
+    const ev = (type, how, keep) => async after => {
+      const d = await gql(env, `query($t:String!,$a:String){events(first:50,after:$a,filter:{type:$t}){pageInfo{hasNextPage endCursor}nodes{timestamp contents{json} transaction{digest}}}}`, { t: pkg + '::identity::' + type, a: after });
+      const c = d.events;
+      return { page: c.pageInfo, rows: c.nodes.filter(n => keep(Number(n.contents.json.tribe_id))).map(n => ({ cid: hex64(n.contents.json.character_id), name: null, from: null, to: Number(n.contents.json.tribe_id), at: n.timestamp, how, tx: n.transaction && n.transaction.digest || n.timestamp })) };
+    };
+    const created = await scanStream(env, pkg, 'created:' + pkg, () => budget-- > 0, ev('CharacterCreated', 'created', t => t >= PLAYER_TRIBE_MIN));
+    const moved = await scanStream(env, pkg, 'moved:' + pkg, () => budget-- > 0, ev('CharacterUpdated', 'moved', () => true));
+    return { created, moved, complete: created.done && moved.done };
+  }
   const created = await scanStream(env, pkg, 'created:' + pkg, () => budget-- > 0, async after => {
     const d = await gql(env, `query($t:String!,$a:String){events(first:50,after:$a,filter:{type:$t}){pageInfo{hasNextPage endCursor}nodes{timestamp contents{json} transaction{digest}}}}`, { t: pkg + '::character::CharacterCreatedEvent', a: after });
     const c = d.events;
