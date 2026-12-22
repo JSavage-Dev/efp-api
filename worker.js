@@ -63,6 +63,8 @@ export default {
         if (route === 'rewrite') return json(await rewrite(req, env, me), 200, cors);
         if (route === 'trash') return json(await trashRoute(req, env, me), 200, cors);
         if (route === 'audit') return json(await auditRoute(req, env, me, url), 200, cors);
+        if (route === 'stock') return json(await stockRoute(req, env, me), 200, cors);
+        if (route === 'claim') return json(await claimRoute(req, env, me), 200, cors);
         if (route === 'admin/sandbox-people') {
           if (!isAdmin(env, me)) throw fail('Admins only', 403);
           let gone = await sandboxGone(env);
@@ -410,6 +412,10 @@ async function ensureTables(env) {
   await run('CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, char_id TEXT, name TEXT, act TEXT NOT NULL, tbl TEXT, k TEXT, extra TEXT, at INTEGER NOT NULL)');
   await run('CREATE INDEX IF NOT EXISTS audit_who ON audit(scope, char_id, at)');
   await run('CREATE INDEX IF NOT EXISTS audit_at ON audit(scope, at)');
+  // a tribemate's shared stock (one per assembly, locked like the map) and the reservations others make against it
+  await run('CREATE TABLE IF NOT EXISTS stock (id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, k TEXT NOT NULL, owner_addr TEXT NOT NULL, owner_char TEXT, owner_name TEXT, kid TEXT, enc TEXT NOT NULL, audience TEXT NOT NULL, expire_days INTEGER NOT NULL DEFAULT 7, updated INTEGER NOT NULL, UNIQUE(scope, owner_addr, k))');
+  await run('CREATE TABLE IF NOT EXISTS claims (id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, stock_id INTEGER NOT NULL, by_addr TEXT NOT NULL, by_char TEXT, by_name TEXT, kid TEXT, enc TEXT NOT NULL, state TEXT NOT NULL DEFAULT \'open\', created INTEGER NOT NULL, updated INTEGER NOT NULL, expires INTEGER NOT NULL)');
+  await run('CREATE INDEX IF NOT EXISTS claims_stock ON claims(stock_id)');
   await run('CREATE TABLE IF NOT EXISTS recovery (addr TEXT PRIMARY KEY, device TEXT NOT NULL, salt TEXT NOT NULL, blob TEXT NOT NULL, updated INTEGER)');
   for (const t of ['dist', 'places', 'sysdetail', 'sysprop']) { await run(`ALTER TABLE ${t} ADD COLUMN kid TEXT`); await run(`ALTER TABLE ${t} ADD COLUMN enc TEXT`); }
   await run('CREATE TABLE IF NOT EXISTS tribe_moves (character_id TEXT NOT NULL, name TEXT, tribe_from INTEGER, tribe_to INTEGER NOT NULL, at TEXT NOT NULL, how TEXT NOT NULL, tx TEXT NOT NULL, UNIQUE(tx, character_id))');
@@ -470,7 +476,7 @@ async function carryOver(req, env, me) {
 // ---------------------------------------------------------------- tribe roles
 // Leader: whoever holds the role on the site, else the earliest member (by join history) still in the tribe.
 // The leader can hand the role on and name officers. Officers see everything; members see what the leader allows.
-const DEFAULT_SETTINGS = { seeDist: true, seePlaces: true, seeScans: true, seeNames: true, memberAdd: true, memberEditOthers: false, memberScanDirect: false };
+const DEFAULT_SETTINGS = { seeDist: true, seePlaces: true, seeScans: true, seeNames: true, memberAdd: true, memberEditOthers: false, memberScanDirect: false, seeStock: true };
 // what one person may do: the leader everything; officers everything unless the leader turned something off for them;
 // members the tribe's settings, unless the leader set something differently for them. review/bin are officers' extras.
 const PERM_KEYS = [...Object.keys(DEFAULT_SETTINGS), 'review', 'bin'];
@@ -499,6 +505,74 @@ async function auditRoute(req, env, me, url) {
     : (await env.DB.prepare('SELECT id, char_id, name, act, tbl, k, extra, at FROM audit WHERE scope = ? AND at < ? ORDER BY at DESC LIMIT 200').bind(scope, before).all()).results;
   const counts = (await env.DB.prepare('SELECT char_id, COUNT(*) AS n, MAX(at) AS last FROM audit WHERE scope = ? GROUP BY char_id').bind(scope).all()).results;
   return { ok: true, days: 90, items: rows, counts };
+}
+
+// ---- shared stock: an owner shares one assembly's contents (locked) with the tribe, officers, or people they pick.
+// Others reserve against it (claims); the owner's next update replaces the contents and clears claims marked taken.
+async function stockCtx(env, me) {
+  if (!me.shared) throw fail('Starter tribes have no tribe stock', 403);
+  const T = await tribeState(env, me), scope = 'tribe:' + me.tribeId + '@' + me.cycle, now = Date.now();
+  await env.DB.prepare("DELETE FROM claims WHERE scope = ? AND expires < ? AND state = 'open'").bind(scope, now).run();
+  const role = T.role, set = perms(T, me.characterId), char = String(me.characterId || '');
+  const sees = s => s.owner_addr === me.address || role === 'leader' || (set.seeStock && (() => { let a = s.audience; try { a = JSON.parse(a) } catch (e) {}
+    return a === 'tribe' || (a === 'officers' && role !== 'member') || (Array.isArray(a) && a.map(String).includes(char)) })());
+  return { T, scope, now, sees, char };
+}
+async function stockRoute(req, env, me) {
+  const C = await stockCtx(env, me), DB = env.DB;
+  if (req.method === 'GET') {
+    const rows = (await DB.prepare('SELECT * FROM stock WHERE scope = ? ORDER BY updated DESC').bind(C.scope).all()).results.filter(C.sees);
+    const ids = rows.map(r => r.id), claims = ids.length ? (await DB.prepare(`SELECT id, stock_id, by_addr, by_char, by_name, kid, enc, state, created, updated, expires FROM claims WHERE stock_id IN (${ids.map(() => '?').join(',')})`).bind(...ids).all()).results : [];
+    let a; return { ok: true, stock: rows.map(r => ({ id: r.id, k: r.k, kid: r.kid, enc: r.enc, owner_name: r.owner_name, owner_char: r.owner_char, mine: r.owner_addr === me.address, audience: (() => { try { a = JSON.parse(r.audience) } catch (e) { a = r.audience } return r.owner_addr === me.address ? a : undefined })(), expire_days: r.expire_days, updated: r.updated })),
+      claims: claims.map(c => ({ id: c.id, stock_id: c.stock_id, kid: c.kid, enc: c.enc, state: c.state, by_name: c.by_name, by_char: c.by_char, mine: c.by_addr === me.address, created: c.created, updated: c.updated, expires: c.expires })) };
+  }
+  const b = await req.json().catch(() => ({}));
+  if (!b.k || String(b.k).length > 200) throw fail('Missing which assembly this is');
+  if (req.method === 'DELETE') {
+    const s = await DB.prepare('SELECT id FROM stock WHERE scope = ? AND owner_addr = ? AND k = ?').bind(C.scope, me.address, b.k).first();
+    if (s) { await DB.batch([DB.prepare('DELETE FROM claims WHERE stock_id = ?').bind(s.id), DB.prepare('DELETE FROM stock WHERE id = ?').bind(s.id)]); await audit(env, me, C.scope, 'stopped sharing stock', 'stock', b.k); }
+    return { ok: true, removed: s ? 1 : 0 };
+  }
+  if (!b.enc || String(b.enc).length > 200000) throw fail('Missing the stock');
+  if (b.kid && b.kid !== await currentKid(env, C.scope)) throw fail('Your map key changed: reload the page and try again', 409);
+  let aud = b.audience; if (!(aud === 'tribe' || aud === 'officers' || (Array.isArray(aud) && aud.length <= 200))) throw fail('Pick who may see it');
+  if (Array.isArray(aud)) aud = aud.map(String);
+  const days = Math.max(1, Math.min(60, Math.floor(Number(b.expire_days) || 7)));
+  const ex = await DB.prepare('SELECT id FROM stock WHERE scope = ? AND owner_addr = ? AND k = ?').bind(C.scope, me.address, b.k).first();
+  await DB.prepare('INSERT INTO stock (scope,k,owner_addr,owner_char,owner_name,kid,enc,audience,expire_days,updated) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(scope,owner_addr,k) DO UPDATE SET kid=excluded.kid, enc=excluded.enc, audience=excluded.audience, expire_days=excluded.expire_days, owner_name=excluded.owner_name, updated=excluded.updated')
+    .bind(C.scope, b.k, me.address, String(me.characterId || ''), me.character || null, b.kid || null, b.enc, JSON.stringify(aud), days, C.now).run();
+  const s = await DB.prepare('SELECT id FROM stock WHERE scope = ? AND owner_addr = ? AND k = ?').bind(C.scope, me.address, b.k).first();
+  // a fresh count already includes what people took: those claims are done
+  let cleared = 0; if (b.counted !== false) cleared = (await DB.prepare("DELETE FROM claims WHERE stock_id = ? AND state = 'taken'").bind(s.id).run()).meta.changes;
+  if (!ex) await audit(env, me, C.scope, 'shared stock', 'stock', b.k);
+  return { ok: true, id: s.id, updated: C.now, cleared };
+}
+async function claimRoute(req, env, me) {
+  const C = await stockCtx(env, me), DB = env.DB, b = await req.json().catch(() => ({}));
+  if (req.method === 'POST') {
+    const s = await DB.prepare('SELECT * FROM stock WHERE id = ? AND scope = ?').bind(Number(b.stock_id), C.scope).first();
+    if (!s || !C.sees(s)) throw fail('That stock is not shared with you', 403);
+    if (s.owner_addr === me.address) throw fail('That is your own stock');
+    if (!b.enc || String(b.enc).length > 50000) throw fail('Missing what you reserve');
+    if (b.kid && b.kid !== await currentKid(env, C.scope)) throw fail('Your map key changed: reload the page and try again', 409);
+    const r = await DB.prepare("INSERT INTO claims (scope,stock_id,by_addr,by_char,by_name,kid,enc,state,created,updated,expires) VALUES (?,?,?,?,?,?,?,'open',?,?,?) RETURNING id")
+      .bind(C.scope, s.id, me.address, C.char, me.character || null, b.kid || null, b.enc, C.now, C.now, C.now + s.expire_days * 864e5).first();
+    await audit(env, me, C.scope, 'reserved from stock of', 'stock', s.k, s.owner_name);
+    return { ok: true, id: r && r.id };
+  }
+  const c = await DB.prepare('SELECT c.*, s.owner_addr, s.k AS sk, s.owner_name, s.expire_days FROM claims c JOIN stock s ON s.id = c.stock_id WHERE c.id = ? AND c.scope = ?').bind(Number(b.id), C.scope).first();
+  if (!c) throw fail('No such reservation', 404);
+  const own = c.by_addr === me.address, owner = c.owner_addr === me.address;
+  if (req.method === 'DELETE') {
+    if (!own && !owner && C.T.role !== 'leader') throw fail('Only whoever made it, or the stock owner, can remove a reservation', 403);
+    await DB.prepare('DELETE FROM claims WHERE id = ?').bind(c.id).run();
+    await audit(env, me, C.scope, own ? 'cancelled a reservation on' : 'cleared a reservation on', 'stock', c.sk, own ? c.owner_name : c.by_name);
+    return { ok: true };
+  }
+  if (!own) throw fail('Only whoever made a reservation can change it', 403);
+  if (b.state === 'taken') { await DB.prepare("UPDATE claims SET state = 'taken', updated = ? WHERE id = ?").bind(C.now, c.id).run(); await audit(env, me, C.scope, 'took reserved items from', 'stock', c.sk, c.owner_name); }
+  else if (b.enc) { if (String(b.enc).length > 50000) throw fail('Too long'); await DB.prepare('UPDATE claims SET enc = ?, kid = ?, updated = ?, expires = ? WHERE id = ?').bind(b.enc, b.kid || c.kid, C.now, C.now + c.expire_days * 864e5, c.id).run(); }
+  return { ok: true };
 }
 async function roster(env, cy, tribe) {
   // members now: everyone who ever joined this tribe whose latest move still has them in it (index-only lookups)
