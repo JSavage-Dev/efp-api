@@ -62,6 +62,7 @@ export default {
         if (route === 'keys') return json(req.method === 'GET' ? await keysView(req, env, me) : await keysAction(req, env, me), 200, cors);
         if (route === 'rewrite') return json(await rewrite(req, env, me), 200, cors);
         if (route === 'trash') return json(await trashRoute(req, env, me), 200, cors);
+        if (route === 'audit') return json(await auditRoute(req, env, me, url), 200, cors);
         if (route === 'admin/sandbox-people') {
           if (!isAdmin(env, me)) throw fail('Admins only', 403);
           let gone = await sandboxGone(env);
@@ -197,7 +198,7 @@ const clean = (s, n) => { s = String(s || '').trim().replace(/\s+/g, ' '); if (!
 async function space(route, req, env, me, url) {
   const cy = me.cycle, mine = 'me:' + me.address + '@' + cy, tribe = me.shared ? 'tribe:' + me.tribeId + '@' + cy : null;
   if (me.sandbox) await sandboxSeed(env, me);
-  const T = me.shared ? await tribeState(env, me) : null, member = T && T.role === 'member', set = T ? T.settings : DEFAULT_SETTINGS;
+  const T = me.shared ? await tribeState(env, me) : null, member = !!T && T.role !== 'leader', set = perms(T, me.characterId);   // member: anyone the leader's limits can apply to
   if (route === 'space' && req.method === 'GET') {
     // ?cycle=previous shows last cycle's data, read-only
     let rc = cy, ro = false;
@@ -216,14 +217,14 @@ async function space(route, req, env, me, url) {
     const hideNames = member && !set.seeNames;
     const tag = r => ({ ...r, kid: r.kid || undefined, enc: r.enc || undefined, shared: r.scope !== m2, scope: undefined, mine: r.by_addr === me.address, by_name: hideNames && r.by_addr !== me.address ? 'a tribemate' : r.by_name, by_addr: undefined });
     const you = { address: me.realAddress || me.address, character: me.character, tribe: me.tribe, shared: me.shared, cycle: cy, role: T ? T.role : null, leader: T && T.leader ? T.leader.name : null,
-      limited: member ? Object.keys(DEFAULT_SETTINGS).filter(k => !set[k]) : [], settings: T ? set : null, admin: isAdmin(env, me), sandbox: me.sandbox || null, carry: ro ? null : await carryNeeded(env, me, T) };
+      limited: member ? Object.keys(DEFAULT_SETTINGS).filter(k => !set[k]) : [], settings: T ? publicSettings(T.settings) : null, mine: T ? set : null, admin: isAdmin(env, me), sandbox: me.sandbox || null, carry: ro ? null : await carryNeeded(env, me, T) };
     // scan suggestions: members see their own waiting ones; officers and the leader get the review list
     let pending = [], review = [];
     if (!ro && t2) {
       const rows = (await env.DB.prepare('SELECT p.id,p.sys,p.data,p.kid,p.enc,p.base,p.by_addr,p.by_name,p.created,(SELECT updated FROM sysdetail d WHERE d.scope=p.scope AND d.sys_key=p.sys_key) AS cur FROM sysprop p WHERE p.scope=? ORDER BY p.created').bind(t2).all()).results;
       const out = r => { let data = null; if (!r.kid) try { data = JSON.parse(r.data) } catch (e) {} return { id: r.id, sys: r.sys, data, kid: r.kid || undefined, enc: r.enc || undefined, by_name: r.by_name, created: r.created, base: r.base, current: r.cur, outdated: !!(r.cur && r.base !== r.cur), mine: r.by_addr === me.address } };
       pending = rows.filter(r => r.by_addr === me.address).map(out);
-      if (T && T.role !== 'member') review = rows.map(out);
+      if (T && T.role !== 'member' && set.review) review = rows.map(out);
     }
     return { ok: true, readOnly: ro, you, pending, review, dist: dist.map(tag), places: places.map(tag), systems: systems.map(r => { const t = tag(r); t.data = null; if (!r.kid) try { t.data = JSON.parse(r.data) } catch (e) {} return t }) };
   }
@@ -235,9 +236,12 @@ async function space(route, req, env, me, url) {
   const guard = async (table, where, binds) => {
     if (!b.share || !member) return;
     const ex = await env.DB.prepare(`SELECT by_addr FROM ${table} WHERE ${where}`).bind(...binds).first();
-    if (ex && ex.by_addr !== me.address && !set.memberEditOthers) throw fail("Your tribe leader has set it so only officers can change other people's entries", 403);
-    if (!ex && req.method !== 'DELETE' && !set.memberAdd) throw fail('Your tribe leader has set it so only officers can add to the shared map', 403);
+    if (ex && ex.by_addr !== me.address && !set.memberEditOthers) throw fail("Your tribe leader hasn't allowed you to change other people's entries", 403);
+    if (!ex && req.method !== 'DELETE' && !set.memberAdd) throw fail("Your tribe leader hasn't allowed you to add to the shared map", 403);
   };
+  // the activity log: added / changed / removed, by lookup code only
+  const was = async (table, where, binds) => b.share ? !!(await env.DB.prepare(`SELECT 1 AS x FROM ${table} WHERE ${where}`).bind(...binds).first()) : false;
+  const log = (act, tbl, k) => b.share ? audit(env, me, scope, act, tbl, k) : null;
   // contents arrive locked by the browser: k = a lookup code (the same name always gives the same code, but the
   // server can't turn it back into the name), enc = the locked contents. Only the tribe's browsers hold the key.
   const s = sealed(b, req.method === 'DELETE' ? 0 : route === 'sys' ? 98304 : 2048);
@@ -245,11 +249,14 @@ async function space(route, req, env, me, url) {
   const bin = (tbl, what) => b.share ? binIt(env, me, tbl, scope, s.k, what, now) : null;
   if (route === 'dist') {
     await guard('dist', "scope=? AND a_key=? AND b_key=''", [scope, s.k]);
+    const had = await was('dist', "scope=? AND a_key=? AND b_key=''", [scope, s.k]);
     await bin('dist', req.method === 'DELETE' ? 'removed' : 'changed');
     if (req.method === 'DELETE') {
       const r = await env.DB.prepare("DELETE FROM dist WHERE scope=? AND a_key=? AND b_key=''").bind(scope, s.k).run();
+      if (r.meta.changes) await log('removed', 'dist', s.k);
       return { ok: true, removed: r.meta.changes };
     }
+    await log(had ? 'changed' : 'added', 'dist', s.k);
     await roomFor(env, 'dist', scope);
     await env.DB.prepare(`INSERT INTO dist (scope,a_key,b_key,a,b,ly,kid,enc,by_addr,by_name,updated) VALUES (?,?,'','','',0,?,?,?,?,?)
       ON CONFLICT(scope,a_key,b_key) DO UPDATE SET kid=excluded.kid,enc=excluded.enc,by_addr=excluded.by_addr,by_name=excluded.by_name,updated=excluded.updated`)
@@ -258,11 +265,14 @@ async function space(route, req, env, me, url) {
   }
   if (route === 'place') {
     await guard('places', 'scope=? AND by_addr=? AND label=?', [scope, me.address, s.k]);
+    const had = await was('places', 'scope=? AND by_addr=? AND label=?', [scope, me.address, s.k]);
     await bin('places', req.method === 'DELETE' ? 'removed' : 'changed');
     if (req.method === 'DELETE') {
       const r = await env.DB.prepare('DELETE FROM places WHERE scope=? AND by_addr=? AND label=?').bind(scope, me.address, s.k).run();
+      if (r.meta.changes) await log('removed', 'places', s.k);
       return { ok: true, removed: r.meta.changes };
     }
+    await log(had ? 'changed' : 'added', 'places', s.k);
     await roomFor(env, 'places', scope);
     await env.DB.prepare(`INSERT INTO places (scope,label,sys,sys_key,ls,kid,enc,by_addr,by_name,updated) VALUES (?,?,'','',NULL,?,?,?,?,?)
       ON CONFLICT(scope,by_addr,label) DO UPDATE SET kid=excluded.kid,enc=excluded.enc,by_name=excluded.by_name,updated=excluded.updated`)
@@ -274,12 +284,14 @@ async function space(route, req, env, me, url) {
     const k = s.k;
     if (b.share && member) {
       const ex = await env.DB.prepare('SELECT by_addr FROM sysdetail WHERE scope=? AND sys_key=?').bind(scope, k).first();
-      if (req.method === 'DELETE' && ex && ex.by_addr !== me.address && !set.memberEditOthers) throw fail("Your tribe leader has set it so only officers can remove other people's scans", 403);
-      if (req.method !== 'DELETE' && !set.memberAdd) throw fail('Your tribe leader has set it so only officers can add to the shared map', 403);
+      if (req.method === 'DELETE' && ex && ex.by_addr !== me.address && !set.memberEditOthers) throw fail("Your tribe leader hasn't allowed you to remove other people's scans", 403);
+      if (req.method !== 'DELETE' && !set.memberAdd) throw fail("Your tribe leader hasn't allowed you to add to the shared map", 403);
     }
+    const had = await was('sysdetail', 'scope=? AND sys_key=?', [scope, k]);
     if (req.method === 'DELETE' || !(b.share && member && !set.memberScanDirect)) await bin('sysdetail', req.method === 'DELETE' ? 'removed' : 'changed');
     if (req.method === 'DELETE') {
       const r = await env.DB.prepare('DELETE FROM sysdetail WHERE scope=? AND sys_key=?').bind(scope, k).run();
+      if (r.meta.changes) await log('removed', 'sysdetail', k);
       return { ok: true, removed: r.meta.changes };
     }
     if (b.share && member && !set.memberScanDirect) {
@@ -289,12 +301,14 @@ async function space(route, req, env, me, url) {
       await env.DB.prepare(`INSERT INTO sysprop (scope,sys_key,sys,data,kid,enc,base,by_addr,by_name,created) VALUES (?,?,'','',?,?,?,?,?,?)
         ON CONFLICT(scope,sys_key,by_addr) DO UPDATE SET kid=excluded.kid,enc=excluded.enc,base=excluded.base,by_name=excluded.by_name,created=excluded.created`)
         .bind(scope, k, s.kid, s.enc, cur ? cur.updated : null, me.address, me.character, now).run();
+      await log('suggested', 'sysdetail', k);
       return { ok: true, pending: true, updated: now };
     }
     await roomFor(env, 'sysdetail', scope);
     await env.DB.prepare(`INSERT INTO sysdetail (scope,sys_key,sys,data,kid,enc,by_addr,by_name,updated) VALUES (?,?,'','',?,?,?,?,?)
       ON CONFLICT(scope,sys_key) DO UPDATE SET sys='',data='',kid=excluded.kid,enc=excluded.enc,by_addr=excluded.by_addr,by_name=excluded.by_name,updated=excluded.updated`)
       .bind(scope, k, s.kid, s.enc, me.address, me.character, now).run();
+    await log(had ? 'changed' : 'added', 'sysdetail', k);
     return { ok: true, updated: now };
   }
   throw fail('Not found', 404);
@@ -318,6 +332,7 @@ async function trashRoute(req, env, me) {
   if (!me.shared) throw fail('Starter tribes have no shared map', 403);
   const T = await tribeState(env, me);
   if (T.role === 'member') throw fail('Only officers and the leader can see removed entries', 403);
+  if (!perms(T, me.characterId).bin) throw fail("Your tribe leader hasn't given you the bin", 403);
   const scope = 'tribe:' + me.tribeId + '@' + me.cycle, DB = env.DB, now = Date.now();
   if (req.method === 'POST') {
     const b = await req.json().catch(() => ({}));
@@ -332,6 +347,7 @@ async function trashRoute(req, env, me) {
         ON CONFLICT(scope,sys_key) DO UPDATE SET sys='',data='',kid=excluded.kid,enc=excluded.enc,by_addr=excluded.by_addr,by_name=excluded.by_name,updated=excluded.updated`).bind(scope, r.k, r.kid, r.enc, r.by_addr, r.by_name, now).run();
     }
     await DB.prepare('DELETE FROM trash WHERE id = ?').bind(r.id).run();
+    await audit(env, me, scope, b.action === 'forget' ? 'cleared from bin' : 'restored', r.tbl, r.k, r.by_name);
   }
   const rows = (await DB.prepare('SELECT id, tbl, kid, enc, by_name, updated, what, gone_name, at FROM trash WHERE scope = ? AND at > ? ORDER BY at DESC LIMIT 300').bind(scope, now - BIN_DAYS * 864e5).all()).results;
   return { ok: true, days: BIN_DAYS, items: rows };
@@ -342,6 +358,7 @@ async function sysReview(req, env, me) {
   if (!me.shared) throw fail('Starter tribes have no shared map', 403);
   const T = await tribeState(env, me);
   if (T.role === 'member') throw fail('Only officers and the leader can review scans', 403);
+  if (!perms(T, me.characterId).review) throw fail("Your tribe leader hasn't given you scan reviews", 403);
   const b = await req.json().catch(() => ({}));
   const scope = 'tribe:' + me.tribeId + '@' + me.cycle;
   const p = await env.DB.prepare('SELECT * FROM sysprop WHERE id=? AND scope=?').bind(Number(b.id) || 0, scope).first();
@@ -353,9 +370,10 @@ async function sysReview(req, env, me) {
         ON CONFLICT(scope,sys_key) DO UPDATE SET sys=excluded.sys,data=excluded.data,kid=excluded.kid,enc=excluded.enc,by_addr=excluded.by_addr,by_name=excluded.by_name,updated=excluded.updated`)
         .bind(scope, p.sys_key, p.sys, p.data, p.kid, p.enc, p.by_addr, p.by_name, now),
       env.DB.prepare('DELETE FROM sysprop WHERE id=?').bind(p.id)]);
+    await audit(env, me, scope, 'approved', 'sysdetail', p.sys_key, p.by_name);
     return { ok: true, approved: p.id, sys: p.sys, updated: now };
   }
-  if (b.action === 'reject') { await env.DB.prepare('DELETE FROM sysprop WHERE id=?').bind(p.id).run(); return { ok: true, rejected: p.id }; }
+  if (b.action === 'reject') { await env.DB.prepare('DELETE FROM sysprop WHERE id=?').bind(p.id).run(); await audit(env, me, scope, 'rejected', 'sysdetail', p.sys_key, p.by_name); return { ok: true, rejected: p.id }; }
   throw fail('Choose approve or reject');
 }
 
@@ -388,6 +406,10 @@ async function ensureTables(env) {
   // removed or overwritten tribe entries, kept 30 days (still locked) so officers can undo spite or mistakes
   await run('CREATE TABLE IF NOT EXISTS trash (id INTEGER PRIMARY KEY AUTOINCREMENT, tbl TEXT NOT NULL, scope TEXT NOT NULL, k TEXT NOT NULL, kid TEXT, enc TEXT, by_addr TEXT, by_name TEXT, updated INTEGER, what TEXT NOT NULL, gone_by TEXT, gone_name TEXT, at INTEGER NOT NULL)');
   await run('CREATE INDEX IF NOT EXISTS trash_scope ON trash(scope, at)');
+  // what each tribemate did on the shared map: the action and the entry's lookup code only (never its contents), kept 90 days
+  await run('CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, char_id TEXT, name TEXT, act TEXT NOT NULL, tbl TEXT, k TEXT, extra TEXT, at INTEGER NOT NULL)');
+  await run('CREATE INDEX IF NOT EXISTS audit_who ON audit(scope, char_id, at)');
+  await run('CREATE INDEX IF NOT EXISTS audit_at ON audit(scope, at)');
   await run('CREATE TABLE IF NOT EXISTS recovery (addr TEXT PRIMARY KEY, device TEXT NOT NULL, salt TEXT NOT NULL, blob TEXT NOT NULL, updated INTEGER)');
   for (const t of ['dist', 'places', 'sysdetail', 'sysprop']) { await run(`ALTER TABLE ${t} ADD COLUMN kid TEXT`); await run(`ALTER TABLE ${t} ADD COLUMN enc TEXT`); }
   await run('CREATE TABLE IF NOT EXISTS tribe_moves (character_id TEXT NOT NULL, name TEXT, tribe_from INTEGER, tribe_to INTEGER NOT NULL, at TEXT NOT NULL, how TEXT NOT NULL, tx TEXT NOT NULL, UNIQUE(tx, character_id))');
@@ -449,6 +471,35 @@ async function carryOver(req, env, me) {
 // Leader: whoever holds the role on the site, else the earliest member (by join history) still in the tribe.
 // The leader can hand the role on and name officers. Officers see everything; members see what the leader allows.
 const DEFAULT_SETTINGS = { seeDist: true, seePlaces: true, seeScans: true, seeNames: true, memberAdd: true, memberEditOthers: false, memberScanDirect: false };
+// what one person may do: the leader everything; officers everything unless the leader turned something off for them;
+// members the tribe's settings, unless the leader set something differently for them. review/bin are officers' extras.
+const PERM_KEYS = [...Object.keys(DEFAULT_SETTINGS), 'review', 'bin'];
+function perms(T, charId) {
+  if (!T) return { ...DEFAULT_SETTINGS, review: false, bin: false };
+  if (T.role === 'leader' && (!T.leader || T.leader.char_id === charId)) return Object.fromEntries(PERM_KEYS.map(k => [k, true]));
+  const s = T.settings || DEFAULT_SETTINGS, own = ((s.people || {})[charId]) || {};
+  const off = T.leader && T.leader.char_id === charId ? false : T.officers.some(o => o.char_id === charId);
+  const base = off ? Object.fromEntries(PERM_KEYS.map(k => [k, true])) : { ...Object.fromEntries(Object.keys(DEFAULT_SETTINGS).map(k => [k, !!s[k]])), review: false, bin: false };
+  for (const k of PERM_KEYS) if (typeof own[k] === 'boolean' && (off || (k !== 'review' && k !== 'bin'))) base[k] = own[k];
+  return base;
+}
+const publicSettings = s => { const o = { ...s }; delete o.people; return o; };
+async function audit(env, me, scope, act, tbl, k, extra) {
+  if (!scope || !String(scope).startsWith('tribe:')) return;
+  const now = Date.now();
+  try { await env.DB.batch([env.DB.prepare('INSERT INTO audit (scope,char_id,name,act,tbl,k,extra,at) VALUES (?,?,?,?,?,?,?,?)').bind(scope, String(me.characterId || ''), me.character || null, act, tbl || null, k || null, extra ? String(extra).slice(0, 200) : null, now),
+    env.DB.prepare('DELETE FROM audit WHERE scope = ? AND at < ?').bind(scope, now - 90 * 864e5)]); } catch (e) { /* the log never blocks a save */ }
+}
+async function auditRoute(req, env, me, url) {
+  if (!me.shared) throw fail('Starter tribes have no shared map', 403);
+  const T = await tribeState(env, me);
+  if (T.role !== 'leader') throw fail('Only the tribe leader can see what each person did', 403);
+  const scope = 'tribe:' + me.tribeId + '@' + me.cycle, who = url.searchParams.get('char'), before = Number(url.searchParams.get('before')) || 9e15;
+  const rows = who ? (await env.DB.prepare('SELECT id, char_id, name, act, tbl, k, extra, at FROM audit WHERE scope = ? AND char_id = ? AND at < ? ORDER BY at DESC LIMIT 200').bind(scope, who, before).all()).results
+    : (await env.DB.prepare('SELECT id, char_id, name, act, tbl, k, extra, at FROM audit WHERE scope = ? AND at < ? ORDER BY at DESC LIMIT 200').bind(scope, before).all()).results;
+  const counts = (await env.DB.prepare('SELECT char_id, COUNT(*) AS n, MAX(at) AS last FROM audit WHERE scope = ? GROUP BY char_id').bind(scope).all()).results;
+  return { ok: true, days: 90, items: rows, counts };
+}
 async function roster(env, cy, tribe) {
   // members now: everyone who ever joined this tribe whose latest move still has them in it (index-only lookups)
   const r = await env.DB.prepare(`SELECT f.character_id,
@@ -504,7 +555,8 @@ async function tribeView(env, me) {
   const T = await tribeState(env, me);
   const boss = T.role !== 'member', roleOf = id => T.leader && T.leader.char_id === id ? 'leader' : T.officers.some(o => o.char_id === id) ? 'officer' : 'member';
   return { ok: true, cycle: me.cycle, role: T.role, leader: T.leader && { id: T.leader.char_id, name: T.leader.name, how: T.leader.source },
-    officers: T.officers.map(o => ({ id: o.char_id, name: o.name })), settings: T.settings, historyComplete: T.scanDone,
+    officers: T.officers.map(o => ({ id: o.char_id, name: o.name })), settings: publicSettings(T.settings), historyComplete: T.scanDone,
+    people: boss ? ((T.settings || {}).people || {}) : undefined, mine: perms(T, me.characterId),
     roster: boss ? T.roster.map(r => ({ id: r.character_id, name: r.name, joined: r.first_at, role: roleOf(r.character_id) })) : undefined };
 }
 async function tribeAction(req, env, me) {
@@ -520,6 +572,7 @@ async function tribeAction(req, env, me) {
     if (r.character_id === me.characterId) throw fail('You are the leader');
     if (b.on) await setRole(r.character_id, r.name, 'officer');
     else await env.DB.prepare('DELETE FROM roles WHERE cycle = ? AND tribe = ? AND char_id = ?').bind(cy, tribe, r.character_id).run();
+    await audit(env, me, 'tribe:' + tribe + '@' + cy, b.on ? 'made officer' : 'made member', null, null, r.name);
   } else if (b.action === 'handoff') {
     const r = who(String(b.id));
     if (me.sandbox && !me.persona) return { ok: true, sandboxNote: `In a real tribe, ${r.name} would now be leader and you'd become an officer. (The sandbox keeps you in the view you picked: switch the sandbox to "officer" to see that side.)`, ...(await tribeView(env, me)) };
@@ -527,10 +580,22 @@ async function tribeAction(req, env, me) {
     await env.DB.prepare("UPDATE roles SET role = 'officer' WHERE cycle = ? AND tribe = ? AND role = 'leader'").bind(cy, tribe).run();
     await setRole(me.characterId, me.character, 'officer');     // the old leader stays on as an officer
     await setRole(r.character_id, r.name, 'leader');
+    await audit(env, me, 'tribe:' + tribe + '@' + cy, 'handed leadership to', null, null, r.name);
+  } else if (b.action === 'person') {
+    // the leader's choices for one person; null puts a setting back to the tribe's (or, for officers, to "allowed")
+    const r = who(String(b.id));
+    if (T.leader && r.character_id === T.leader.char_id) throw fail('The leader can always do everything');
+    const people = { ...((T.settings || {}).people || {}) }, cur = { ...(people[r.character_id] || {}) };
+    for (const k of PERM_KEYS) if (b.perms && k in b.perms) { if (b.perms[k] === null) delete cur[k]; else cur[k] = !!b.perms[k]; }
+    if (Object.keys(cur).length) people[r.character_id] = cur; else delete people[r.character_id];
+    const ns = { ...T.settings, people };
+    await env.DB.prepare('INSERT INTO tribe_settings (cycle,tribe,json,updated) VALUES (?,?,?,?) ON CONFLICT(cycle,tribe) DO UPDATE SET json=excluded.json, updated=excluded.updated').bind(cy, tribe, JSON.stringify(ns), now).run();
+    await audit(env, me, 'tribe:' + tribe + '@' + cy, 'changed permissions of', null, null, r.name);
   } else if (b.action === 'settings') {
-    const ns = {};
+    const ns = { people: (T.settings || {}).people || {} };
     for (const k of Object.keys(DEFAULT_SETTINGS)) ns[k] = b.settings && k in b.settings ? !!b.settings[k] : T.settings[k];
     await env.DB.prepare('INSERT INTO tribe_settings (cycle,tribe,json,updated) VALUES (?,?,?,?) ON CONFLICT(cycle,tribe) DO UPDATE SET json=excluded.json, updated=excluded.updated').bind(cy, tribe, JSON.stringify(ns), now).run();
+    await audit(env, me, 'tribe:' + tribe + '@' + cy, 'changed the tribe settings', null, null, null);
   } else throw fail('Unknown action');
   return { ok: true, ...(await tribeView(env, me)) };
 }

@@ -67,6 +67,10 @@ browser *and* your key backup loses your private map (the tribe map comes back f
 `POST /api/login` · `GET /api/me` · `GET /api/space[?cycle=previous]` · `PUT|DELETE /api/dist` · `PUT|DELETE /api/place` · `PUT|DELETE /api/sys` · `POST /api/sysreview`
 · `GET|POST /api/tribe` · `POST /api/carry` · `GET|POST /api/keys` · `POST /api/rewrite` · `GET /api/tribe-founder` · `/api/admin/*` (admins only) · `GET /api/health`
 
+## Per-person permissions and the activity log
+- The leader can give one person settings of their own (`POST /api/tribe {action:'person', id, perms:{key:true|false|null}}`; `null` returns it to the default). Members start from the tribe's settings; officers start from "everything allowed", plus `review` (approve scans) and `bin` (removed entries).
+- Every change to the tribe map, scan review, bin action and role or settings change is logged in `audit` with the action and the entry's lookup code only (never its contents), kept 90 days. `GET /api/audit?char=<id>` is for the leader; the browser turns lookup codes back into names from the entries it can unlock.
+
 ## Deploy
 Cloudflare Workers Builds deploys this repo on every push to `main` (`npx wrangler deploy`, config in `wrangler.jsonc`).
 See [SETUP.md](SETUP.md) for first-time setup. Settings: `SESSION_SECRET` (secret), `ADMIN_ADDRS` (comma-separated wallet addresses),
