@@ -51,7 +51,7 @@ export default {
         await ensureTables(env);
         return json(await space(route, req, env, me, url), 200, cors);
       }
-      if (['tribe', 'carry', 'sysreview', 'keys', 'rewrite', 'trash'].includes(route) || route.startsWith('admin/')) {
+      if (['tribe', 'carry', 'sysreview', 'keys', 'rewrite', 'trash', 'audit', 'stock', 'claim'].includes(route) || route.startsWith('admin/')) {
         const me = await readSession(req, env);
         if (!me) return json({ ok: false, error: 'Please sign in again' }, 401, cors);
         if (!env.DB) throw fail('Server has no database connected (binding DB)', 500);
