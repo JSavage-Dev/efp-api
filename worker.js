@@ -1049,13 +1049,14 @@ async function circleRoute(req, env, me) {
 // pushes it now; a newer scan of a system already showing waits its own 24 hours while the old one stays up.
 const MASTER_WAIT = 864e5;
 async function masterView(env, me, rc) {
-  const DB = env.DB, now = Date.now(), like = 'master:%@' + rc, mine = 'master:' + me.address + '@' + rc;
+  // (no LIKE here: the database refuses patterns over 50 characters, and a cycle id alone is 66)
+  const DB = env.DB, now = Date.now(), tail = '@' + rc, mine = 'master:' + me.address + '@' + rc, IN_M = "scope > 'master:' AND scope < 'master;' AND substr(scope, -length(?1)) = ?1";
   for (const t of ['sysdetail', 'dist']) {   // pending updates whose time has come
     const set = t === 'sysdetail' ? 'data = pend' : 'ly = CAST(pend AS REAL)';
-    await DB.prepare(`UPDATE ${t} SET ${set}, vis = pend_vis, updated = pend_vis, pend = NULL, pend_vis = NULL WHERE scope LIKE ? AND pend_vis IS NOT NULL AND pend_vis <= ?`).bind(like, now).run().catch(() => null);
+    await DB.prepare(`UPDATE ${t} SET ${set}, vis = pend_vis, updated = pend_vis, pend = NULL, pend_vis = NULL WHERE ${IN_M} AND pend_vis IS NOT NULL AND pend_vis <= ?2`).bind(tail, now).run().catch(() => null);
   }
-  const sys = (await DB.prepare('SELECT scope, sys, data, by_name, updated, vis, pend, pend_vis FROM sysdetail WHERE scope LIKE ? AND (vis <= ? OR scope = ?) ORDER BY updated DESC LIMIT 3000').bind(like, now, mine).all()).results;
-  const dist = (await DB.prepare('SELECT scope, a, b, ly, by_name, updated, vis, pend, pend_vis FROM dist WHERE scope LIKE ? AND (vis <= ? OR scope = ?) ORDER BY updated DESC LIMIT 5000').bind(like, now, mine).all()).results;
+  const sys = (await DB.prepare('SELECT scope, sys, data, by_name, updated, vis, pend, pend_vis FROM sysdetail WHERE ' + IN_M + ' AND (vis <= ?2 OR scope = ?3) ORDER BY updated DESC LIMIT 3000').bind(tail, now, mine).all()).results;
+  const dist = (await DB.prepare('SELECT scope, a, b, ly, by_name, updated, vis, pend, pend_vis FROM dist WHERE ' + IN_M + ' AND (vis <= ?2 OR scope = ?3) ORDER BY updated DESC LIMIT 5000').bind(tail, now, mine).all()).results;
   const out = r => { const m = r.scope === mine, o = { by_name: r.by_name || (m ? me.character : 'A player'), named: !!r.by_name, updated: r.updated, mine: m };
     if (m) { o.vis = r.vis; o.waiting = r.vis > now ? r.vis : r.pend_vis || null; }
     return o; };

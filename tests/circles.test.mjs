@@ -1,10 +1,10 @@
 // Circles (groups of friends with their own locked map) and the master map (open to everyone signed in, 24 hours late)
 import fs from 'node:fs';import { DatabaseSync } from 'node:sqlite';import crypto from 'node:crypto';import {_test as T} from './.worker_test.mjs';
 const sq=new DatabaseSync(':memory:');sq.exec(fs.readFileSync('schema.sql','utf8'));
-const stmt=(sql)=>{let args=[];const st=sq.prepare(sql);const o={bind(...a){args=a;return o},async all(){return {results:st.all(...args)}},async first(){return st.get(...args)},async run(){const r=st.run(...args);return {meta:{changes:Number(r.changes)}}}};return o};
+const stmt=(sql)=>{let args=[];const st=sq.prepare(sql);const o={bind(...a){if(/LIKE\s*\?/.test(sql)&&a.some(x=>typeof x==='string'&&x.includes('%')&&x.length>50))throw new Error('D1_ERROR: LIKE or GLOB pattern too complex');args=a;return o},async all(){return {results:st.all(...args)}},async first(){return st.get(...args)},async run(){const r=st.run(...args);return {meta:{changes:Number(r.changes)}}}};return o};
 const DB={prepare:stmt,async batch(a){for(const x of a)await x.run();return []}};
 globalThis.fetch=async(u,o)=>{const q=JSON.parse(o.body).query;return new Response(JSON.stringify({data:q.includes('events(')?{events:{pageInfo:{hasNextPage:false},nodes:[]}}:{transactions:{pageInfo:{hasNextPage:false,endCursor:'x'},nodes:[]}}}))};
-const env={DB};const CY='0x8888',ok=(c,m)=>console.log((c?'PASS':'FAIL')+' · '+m);
+const env={DB};const CY='0x'+'8'.repeat(64),ok=(c,m)=>console.log((c?'PASS':'FAIL')+' · '+m);
 const who=(n,c,tribe)=>({address:'0x'+n.toLowerCase(),character:n,characterId:c,tribeId:tribe||1000167,tribe:'x',scope:'private',shared:false,cycle:CY});
 const ann=who('Ann','a8'),bob=who('Bob','b8'),cy=who('Cy','c8');
 const req=(m,b,u)=>new Request(u||'https://x/api/x',{method:m,body:b?JSON.stringify(b):undefined,headers:{'content-type':'application/json'}});
