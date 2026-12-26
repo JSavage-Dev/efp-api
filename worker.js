@@ -242,7 +242,7 @@ async function space(route, req, env, me, url) {
   if (scope instanceof Error) throw scope;
   if (typeof b.to === 'string' && b.to.startsWith('c:')) {   // one of your circles: only its members' browsers hold its key
     const id = b.to.slice(2);
-    if (!await env.DB.prepare('SELECT 1 AS x FROM circle_members WHERE circle = ? AND addr = ?').bind(id, me.address).first()) throw fail('You are not in that circle', 403);
+    if (!await env.DB.prepare('SELECT 1 AS x FROM circle_members WHERE circle = ? AND addr = ?').bind(id, me.address).first()) throw fail('You are not in that sharing group', 403);
     if (b.share) throw fail('Choose one place to share to', 400);
     scope = 'circle:' + id + '@' + cy;
   }
@@ -991,7 +991,7 @@ async function myCircles(env, me) {
 }
 async function circleRoute(req, env, me) {
   const DB = env.DB, now = Date.now();
-  if (me.sandbox) throw fail('Circles are not part of the sandbox', 400);
+  if (me.sandbox) throw fail('Sharing groups are not part of the sandbox', 400);
   const list = async () => {
     const cs = await myCircles(env, me), out = [];
     for (const c of cs) {
@@ -1002,11 +1002,11 @@ async function circleRoute(req, env, me) {
   };
   if (req.method === 'GET') return list();
   const b = await req.json().catch(() => ({})), id = String(b.id || '');
-  const mineC = async () => { if (!CID_RE.test(id) || !await DB.prepare('SELECT 1 AS x FROM circle_members WHERE circle = ? AND addr = ?').bind(id, me.address).first()) throw fail('You are not in that circle', 403); };
+  const mineC = async () => { if (!CID_RE.test(id) || !await DB.prepare('SELECT 1 AS x FROM circle_members WHERE circle = ? AND addr = ?').bind(id, me.address).first()) throw fail('You are not in that sharing group', 403); };
   const count = async () => (await DB.prepare('SELECT COUNT(*) AS n FROM circle_members WHERE addr = ?').bind(me.address).first()).n;
   if (b.action === 'create') {
     const name = clean(b.name, 40);
-    if (await count() >= CIRCLE_MAX) throw fail('You are in ' + CIRCLE_MAX + ' circles: leave one first', 429);
+    if (await count() >= CIRCLE_MAX) throw fail('You are in ' + CIRCLE_MAX + ' sharing groups: leave one first', 429);
     const nid = hexOf(8);
     await DB.batch([DB.prepare('INSERT INTO circles (id, name, code, extras, by_name, created) VALUES (?,?,?,0,?,?)').bind(nid, name, hexOf(12), me.character, now),
       DB.prepare('INSERT INTO circle_members (circle, addr, char_id, name, joined) VALUES (?,?,?,?,?)').bind(nid, me.address, me.characterId, me.character, now)]);
@@ -1018,8 +1018,8 @@ async function circleRoute(req, env, me) {
     const c = await DB.prepare('SELECT id, code FROM circles WHERE id = ?').bind(id).first();
     if (!c || c.code !== code) throw fail('That invite link no longer works: ask for a new one', 404);
     if (await DB.prepare('SELECT 1 AS x FROM circle_members WHERE circle = ? AND addr = ?').bind(id, me.address).first()) return list();
-    if (await count() >= CIRCLE_MAX) throw fail('You are in ' + CIRCLE_MAX + ' circles: leave one first', 429);
-    if ((await DB.prepare('SELECT COUNT(*) AS n FROM circle_members WHERE circle = ?').bind(id).first()).n >= CIRCLE_PEOPLE) throw fail('That circle is full (' + CIRCLE_PEOPLE + ' people)', 429);
+    if (await count() >= CIRCLE_MAX) throw fail('You are in ' + CIRCLE_MAX + ' sharing groups: leave one first', 429);
+    if ((await DB.prepare('SELECT COUNT(*) AS n FROM circle_members WHERE circle = ?').bind(id).first()).n >= CIRCLE_PEOPLE) throw fail('That sharing group is full (' + CIRCLE_PEOPLE + ' people)', 429);
     await DB.prepare('INSERT INTO circle_members (circle, addr, char_id, name, joined) VALUES (?,?,?,?,?)').bind(id, me.address, me.characterId, me.character, now).run();
     const r = await list(); r.joined = id; return r;
   }
@@ -1040,7 +1040,7 @@ async function circleRoute(req, env, me) {
   if (b.action === 'extras') { await DB.prepare('UPDATE circles SET extras = ? WHERE id = ?').bind(b.on ? 1 : 0, id).run(); return list(); }   // any member
   if (b.action === 'rename') { await DB.prepare('UPDATE circles SET name = ? WHERE id = ?').bind(clean(b.name, 40), id).run(); return list(); }
   if (b.action === 'newlink') { await DB.prepare('UPDATE circles SET code = ? WHERE id = ?').bind(hexOf(12), id).run(); return list(); }   // the old invite link stops working
-  throw fail('Unknown circle action', 400);
+  throw fail('Unknown sharing group action', 400);
 }
 
 // ---------------------------------------------------------------- the master map (anyone signed in can see it)

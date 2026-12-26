@@ -25,7 +25,7 @@ can check what it does with their data. The planner site itself (https://evefron
 | `carry` | whether a player / tribe chose to carry data into a new cycle |
 | `tribe_moves`, `chain_scan` | a copy of public Sui data: which character joined or left which tribe, and when |
 | `cycles` | the world package id of each game cycle seen |
-| `circles`, `circle_members` | circles of friends: a name, an invite code, the master-map extras switch, and who is in each (wallet, character name, when they joined). No leader: people join with the invite link and only leave by themselves |
+| `circles`, `circle_members` | **sharing groups** (called circles in the code; made on the website, not the game's): a name, an invite code, the master-map extras switch, and who is in each (wallet, character name, when they joined). No leader: people join with the invite link and only leave by themselves |
 | `dist`, `sysdetail` with scope `master:…` | the **master map**: solar systems and star distances a player chose to show to everyone signed in. These are **not locked** (everyone has to be able to read them). Each shows 24 hours after it is shared unless the player pushes it now; the finder's name shows only if they opt in |
 
 A row's **scope** is `tribe:<tribe id>@<cycle>` (shared with your tribe), `circle:<circle id>@<cycle>` (shared with a circle; locked like the tribe map, with a key only its members' browsers hold, changed when someone leaves), `master:<wallet>@<cycle>` (the open master map) or `me:<wallet>@<cycle>` (only you). Assemblies and bookmarks never go on the master map.
