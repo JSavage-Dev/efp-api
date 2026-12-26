@@ -924,7 +924,7 @@ async function rewrite(req, env, me) {
     const t = SEAL_TABLES[it.table];
     let s; try { s = t && sealed(it, it.table.startsWith('sys') ? 98304 : 2048) } catch (e) { s = null }
     const row = s && await DB.prepare(`SELECT rowid AS id, scope, by_addr, ${it.table === 'sysprop' ? 'created' : 'updated'} AS updated FROM ${it.table} WHERE rowid = ?`).bind(Number(it.id) || 0).first();
-    if (!row || !scopes.includes(row.scope) || (!row.scope.startsWith('me:') && !boss && row.by_addr !== me.address)) { skipped++; continue; }
+    if (!row || !scopes.includes(row.scope) || (!row.scope.startsWith('me:') && !row.scope.startsWith('circle:') && !boss && row.by_addr !== me.address)) { skipped++; continue; }   // a circle has no leader: any member re-locks after a key change
     if (!(row.scope in cur)) cur[row.scope] = await currentKid(env, row.scope);
     if (s.kid !== cur[row.scope]) { skipped++; continue; }
     const keyArgs = t.by ? [row.by_addr, s.k] : [s.k];
