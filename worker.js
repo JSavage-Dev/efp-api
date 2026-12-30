@@ -81,6 +81,11 @@ export default {
         if (route === 'admin/sandbox-reset') { if (!me.sandbox) throw fail('Turn the sandbox on first', 400); return json(await sandboxReset(env, me), 200, cors); }
         return json(await admin(route.slice(6), req, url, env, me), 200, cors);
       }
+      if (route === 'fit' || route.startsWith('fit/')) {   // short links for shared ship fits (public: no sign-in)
+        if (!env.DB) throw fail('Server has no database connected (binding DB)', 500);
+        await ensureTables(env);
+        return json(await fitRoute(route, req, env), 200, cors);
+      }
       if (route === 'tribe-founder') {   // TEST: who joined this tribe first (from the chain's history)
         const me = await readSession(req, env);
         if (!me) return json({ ok: false, error: 'Please sign in again' }, 401, cors);
@@ -397,9 +402,41 @@ async function sysReview(req, env, me) {
 // Map data is stored per cycle (scope "...@<package>"), so a new cycle starts clean and the old one stays as an archive.
 const LEGACY_CYCLE = '0x7be18d6294e533bedd9a5d70a96ce8d9d4b87a7c74188ba65d3fe966bbed9d92';   // cycle 7 (data saved before cycles existed)
 let TABLES_OK = false;
+// ---------------------------------------------------------------- short links for shared ship fits
+// POST /api/fit {d} stores a packed fit (the site's own #fit= text, at most 16 KB) and answers a short id made from its
+// hash, so the same fit always gets the same id. GET /api/fit/<id> gives it back. No sign-in: a fit is not secret
+// (whoever has the link sees it). Each network address may add 60 new fits an hour; only a hash of the address is kept.
+async function fitRoute(route, req, env) {
+  const DB = env.DB;
+  if (req.method === 'GET') {
+    const id = route.slice(4);
+    if (!/^[A-Za-z0-9_-]{6,16}$/.test(id)) throw fail('Bad fit id');
+    const r = await DB.prepare('SELECT d FROM fits WHERE id=?').bind(id).first();
+    if (!r) throw fail('That fit link is not known (it may have been made on another site)', 404);
+    await DB.prepare('UPDATE fits SET seen=? WHERE id=?').bind(Date.now(), id).run().catch(() => null);
+    return { ok: true, d: r.d };
+  }
+  if (req.method !== 'POST' || route !== 'fit') throw fail('Not found', 404);
+  const b = await req.json().catch(() => ({}));
+  const d = String(b.d || '');
+  if (!d || d.length > 16000 || !/^[A-Za-z0-9_-]+$/.test(d)) throw fail('Not a fit');
+  const h = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(d)));
+  const id = b64u(h).slice(0, 10);
+  const have = await DB.prepare('SELECT id FROM fits WHERE id=?').bind(id).first();
+  if (have) return { ok: true, id };
+  const ip = req.headers.get('CF-Connecting-IP') || '';
+  const ih = b64u(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode('efp-fit|' + ip)))).slice(0, 16);
+  const n = await DB.prepare('SELECT COUNT(*) AS n FROM fits WHERE ip=? AND created>?').bind(ih, Date.now() - 3600000).first();
+  if (n && n.n >= 60) throw fail('Too many new fit links from here this hour, try again later', 429);
+  await DB.prepare('INSERT OR IGNORE INTO fits (id,d,created,ip,seen) VALUES (?,?,?,?,?)').bind(id, d, Date.now(), ih, null).run();
+  return { ok: true, id };
+}
+
 async function ensureTables(env) {
   if (TABLES_OK) return;
   const DB = env.DB, run = sql => DB.prepare(sql).run().catch(() => null);
+  await run('CREATE TABLE IF NOT EXISTS fits (id TEXT PRIMARY KEY, d TEXT NOT NULL, created INTEGER NOT NULL, ip TEXT, seen INTEGER)');
+  await run('CREATE INDEX IF NOT EXISTS fits_ip ON fits (ip, created)');
   await run('CREATE TABLE IF NOT EXISTS cycles (pkg TEXT PRIMARY KEY, first_seen INTEGER NOT NULL, label TEXT)');
   await run('ALTER TABLE cycles ADD COLUMN kind TEXT');   // how the chain is read: character (Cycle 7) or identity (Cycle 8+)
   await run('CREATE TABLE IF NOT EXISTS roles (cycle TEXT NOT NULL, tribe INTEGER NOT NULL, char_id TEXT NOT NULL, name TEXT, role TEXT NOT NULL, by_name TEXT, updated INTEGER, UNIQUE(cycle, tribe, char_id))');
