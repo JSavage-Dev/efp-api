@@ -86,6 +86,12 @@ export default {
         await ensureTables(env);
         return json(await fitRoute(route, req, env), 200, cors);
       }
+      if (route === 'dev' || route.startsWith('dev/')) {   // Dev Corner: reading is public, posting needs a session
+        if (!env.DB) throw fail('Server has no database connected (binding DB)', 500);
+        await ensureTables(env);
+        const me = await readSession(req, env);
+        return json(await devRoute(route.slice(4), req, env, me, url), 200, cors);
+      }
       if (route === 'tribe-founder') {   // TEST: who joined this tribe first (from the chain's history)
         const me = await readSession(req, env);
         if (!me) return json({ ok: false, error: 'Please sign in again' }, 401, cors);
@@ -432,10 +438,164 @@ async function fitRoute(route, req, env) {
   return { ok: true, id };
 }
 
+// ---------------------------------------------------------------- Dev Corner
+// Community projects for EVE Frontier: anyone signed in can post one; an author's first post waits for an admin
+// (ADMIN_ADDRS) to approve it, after which their posts and updates show at once. Reading is public.
+//   GET    dev/projects?type=&status=&platform=&q=&sort=new|updated|liked&mine=1&following=1
+//   GET    dev/project/<id>                 project + updates + comments + likes / follows (and mine)
+//   POST   dev/project  {title,type,hl,descr,links:{web,github,discord,media},status,platforms}
+//   PUT    dev/project/<id> {...same}       owner or admin        DELETE dev/project/<id>
+//   POST   dev/project/<id>/update {kind,title,body}   owner      POST dev/project/<id>/like | follow (toggle)
+//   POST   dev/project/<id>/comment {text}  DELETE dev/comment/<cid>   POST dev/project/<id>/report {why, comment}
+//   GET    dev/feed                         updates from the projects you follow
+//   GET    dev/review   POST dev/review {id, action: approve|reject|hide|show, report}      admins
+const DEV_TYPES = ['dApps & Smart Assemblies', 'Desktop tools', 'Maps & navigation', 'Industry & planning', 'Data, APIs & SDKs', 'Discord bots', 'Guides & tutorials', 'Tribe sites', 'Art & media'];
+const DEV_STATUS = ['Idea', 'In progress', 'Released'], DEV_PLAT = ['Web', 'Windows', 'In-game dApp', 'Discord'], DEV_KINDS = ['Released', 'Working on', 'News'];
+async function devRoute(r, req, env, me, url) {
+  const DB = env.DB, now = Date.now(), adm = isAdmin(env, me), addr = me ? String(me.address).toLowerCase() : '';
+  const need = () => { if (!me) throw fail('Sign in with EVE Vault first', 401); };
+  const body = async () => req.method === 'GET' || req.method === 'DELETE' ? {} : await req.json().catch(() => ({}));
+  const txt = (v, max, name, must) => { const t = String(v == null ? '' : v).replace(/\s+$/g, '').replace(/^\s+/, ''); if (must && !t) throw fail(name + ' is needed'); if (t.length > max) throw fail(`${name} is too long (${max} characters at most)`); return t; };
+  const link = (v, name) => { const t = String(v || '').trim(); if (!t) return ''; if (t.length > 300 || !/^https?:\/\/[^\s<>"']+$/i.test(t)) throw fail(name + ' must be a web link (https://…)'); return t; };
+  const proj = async id => { const p = await DB.prepare('SELECT * FROM dev_projects WHERE id=?').bind(id).first(); if (!p) throw fail('No such project', 404); return p; };
+  const canSee = p => p.state === 'ok' || adm || (me && p.by_addr === addr);
+  const mine = p => adm || (me && p.by_addr === addr);
+  const out = p => ({ id: p.id, title: p.title, type: p.type, hl: p.hl, descr: p.descr || '', links: JSON.parse(p.links || '{}'), status: p.status,
+    platforms: JSON.parse(p.platforms || '[]'), by: p.by_name || 'A pilot', tribe: p.tribe || '', state: p.state, created: p.created, updated: p.updated, mine: !!(me && p.by_addr === addr) });
+  const fields = async (b, p0) => {
+    const type = b.type != null ? String(b.type) : p0 && p0.type; if (!DEV_TYPES.includes(type)) throw fail('Pick a main type');
+    const status = b.status != null ? String(b.status) : (p0 ? p0.status : 'In progress'); if (!DEV_STATUS.includes(status)) throw fail('Pick a status');
+    const plats = b.platforms != null ? [...new Set((Array.isArray(b.platforms) ? b.platforms : []).map(String))].filter(x => DEV_PLAT.includes(x)) : JSON.parse((p0 && p0.platforms) || '[]');
+    const L = b.links != null ? b.links || {} : JSON.parse((p0 && p0.links) || '{}');
+    const links = { web: link(L.web, 'Website'), github: link(L.github, 'GitHub'), discord: link(L.discord, 'Discord'), media: link(L.media, 'Video or picture') };
+    return { title: b.title != null ? txt(b.title, 80, 'Project name', true) : p0.title, type, hl: b.hl != null ? txt(b.hl, 140, 'Highlight', true) : p0.hl,
+      descr: b.descr != null ? txt(b.descr, 4000, 'Description') : (p0 && p0.descr) || '', status, platforms: JSON.stringify(plats), links: JSON.stringify(links) };
+  };
+  const counts = async ids => { const L = {}, F = {}, C = {}; if (!ids.length) return { L, F, C }; const q = ids.map(() => '?').join(',');
+    for (const [t, o] of [['dev_likes', L], ['dev_follows', F], ['dev_comments', C]]) (await DB.prepare(`SELECT project, COUNT(*) AS n FROM ${t} WHERE project IN (${q}) GROUP BY project`).bind(...ids).all()).results.forEach(x => o[x.project] = x.n);
+    return { L, F, C }; };
+  let m;
+  if (r === 'projects' && req.method === 'GET') {
+    const g = k => url.searchParams.get(k) || '';
+    let rows = (await DB.prepare("SELECT * FROM dev_projects WHERE state='ok' OR by_addr=? ORDER BY updated DESC LIMIT 500").bind(addr || '-').all()).results;
+    if (g('mine') && me) rows = rows.filter(p => p.by_addr === addr);
+    if (g('following') && me) { const f = new Set((await DB.prepare('SELECT project FROM dev_follows WHERE addr=?').bind(addr).all()).results.map(x => x.project)); rows = rows.filter(p => f.has(p.id)); }
+    if (g('type')) rows = rows.filter(p => p.type === g('type'));
+    if (g('status')) rows = rows.filter(p => p.status === g('status'));
+    if (g('platform')) rows = rows.filter(p => JSON.parse(p.platforms || '[]').includes(g('platform')));
+    if (g('q')) { const q = g('q').toLowerCase(); rows = rows.filter(p => [p.title, p.hl, p.by_name, p.tribe, p.descr].join(' ').toLowerCase().includes(q)); }
+    const { L, F, C } = await counts(rows.map(p => p.id));
+    let list = rows.map(p => ({ ...out(p), likes: L[p.id] || 0, followers: F[p.id] || 0, comments: C[p.id] || 0 }));
+    const sort = g('sort') || 'updated';
+    list.sort(sort === 'new' ? (a, b) => b.created - a.created : sort === 'liked' ? (a, b) => b.likes - a.likes || b.updated - a.updated : (a, b) => b.updated - a.updated);
+    const types = {}; (await DB.prepare("SELECT type, COUNT(*) AS n FROM dev_projects WHERE state='ok' GROUP BY type").all()).results.forEach(x => types[x.type] = x.n);
+    return { ok: true, projects: list, types, me: me ? { name: me.character, tribe: me.tribe, admin: adm } : null };
+  }
+  if ((m = /^project\/([A-Za-z0-9_-]{6,16})$/.exec(r)) && req.method === 'GET') {
+    const p = await proj(m[1]); if (!canSee(p)) throw fail('No such project', 404);
+    const { L, F } = await counts([p.id]);
+    const updates = (await DB.prepare('SELECT id,kind,title,body,created FROM dev_updates WHERE project=? ORDER BY created DESC LIMIT 100').bind(p.id).all()).results;
+    const comments = (await DB.prepare('SELECT id,by_addr,by_name,text,created FROM dev_comments WHERE project=? ORDER BY created DESC LIMIT 200').bind(p.id).all()).results
+      .map(c => ({ id: c.id, by: c.by_name || 'A pilot', text: c.text, created: c.created, canDelete: !!(me && (c.by_addr === addr || p.by_addr === addr)) || adm }));
+    const liked = me ? !!(await DB.prepare('SELECT 1 AS x FROM dev_likes WHERE project=? AND addr=?').bind(p.id, addr).first()) : false;
+    const following = me ? !!(await DB.prepare('SELECT 1 AS x FROM dev_follows WHERE project=? AND addr=?').bind(p.id, addr).first()) : false;
+    return { ok: true, project: { ...out(p), likes: L[p.id] || 0, followers: F[p.id] || 0 }, updates, comments, liked, following, me: me ? { name: me.character, admin: adm } : null };
+  }
+  if (r === 'project' && req.method === 'POST') {
+    need(); const b = await body(), f = await fields(b, null);
+    const n = await DB.prepare('SELECT COUNT(*) AS n FROM dev_projects WHERE by_addr=? AND created>?').bind(addr, now - 86400000).first();
+    if (n && n.n >= 5 && !adm) throw fail('That\'s 5 new projects today: add updates to them instead, or try again tomorrow', 429);
+    const au = await DB.prepare('SELECT ok FROM dev_authors WHERE addr=?').bind(addr).first();
+    if (au && au.ok === 0) throw fail('Posting in the Dev Corner is switched off for this pilot', 403);
+    const state = adm || (au && au.ok) ? 'ok' : 'pending';
+    const id = b64u(crypto.getRandomValues(new Uint8Array(8))).slice(0, 10);
+    await DB.prepare('INSERT INTO dev_projects (id,by_addr,by_name,tribe,title,type,hl,descr,links,status,platforms,state,created,updated) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+      .bind(id, addr, me.character || '', me.tribe || '', f.title, f.type, f.hl, f.descr, f.links, f.status, f.platforms, state, now, now).run();
+    return { ok: true, id, state };
+  }
+  if ((m = /^project\/([A-Za-z0-9_-]{6,16})$/.exec(r)) && (req.method === 'PUT' || req.method === 'DELETE')) {
+    need(); const p = await proj(m[1]); if (!mine(p)) throw fail('Only its author can change this project', 403);
+    if (req.method === 'DELETE') { for (const t of ['dev_updates', 'dev_likes', 'dev_follows', 'dev_comments', 'dev_reports']) await DB.prepare(`DELETE FROM ${t} WHERE project=?`).bind(p.id).run(); await DB.prepare('DELETE FROM dev_projects WHERE id=?').bind(p.id).run(); return { ok: true }; }
+    const f = await fields(await body(), p);
+    await DB.prepare('UPDATE dev_projects SET title=?,type=?,hl=?,descr=?,links=?,status=?,platforms=?,updated=? WHERE id=?').bind(f.title, f.type, f.hl, f.descr, f.links, f.status, f.platforms, now, p.id).run();
+    return { ok: true };
+  }
+  if ((m = /^project\/([A-Za-z0-9_-]{6,16})\/(update|like|follow|comment|report)$/.exec(r)) && req.method === 'POST') {
+    need(); const p = await proj(m[1]); if (!canSee(p)) throw fail('No such project', 404); const b = await body();
+    if (m[2] === 'update') {
+      if (!mine(p)) throw fail('Only its author can post updates', 403);
+      const kind = DEV_KINDS.includes(b.kind) ? b.kind : 'News', title = txt(b.title, 120, 'Update title', true), bd = txt(b.body, 2000, 'Update');
+      const n = await DB.prepare('SELECT COUNT(*) AS n FROM dev_updates WHERE project=? AND created>?').bind(p.id, now - 86400000).first();
+      if (n && n.n >= 20 && !adm) throw fail('That\'s 20 updates today: try again tomorrow', 429);
+      await DB.prepare('INSERT INTO dev_updates (project,kind,title,body,created) VALUES (?,?,?,?,?)').bind(p.id, kind, title, bd, now).run();
+      if (kind === 'Released' && p.status !== 'Released') await DB.prepare("UPDATE dev_projects SET status='Released' WHERE id=?").bind(p.id).run();
+      await DB.prepare('UPDATE dev_projects SET updated=? WHERE id=?').bind(now, p.id).run(); return { ok: true };
+    }
+    if (m[2] === 'like' || m[2] === 'follow') {
+      if (p.state !== 'ok') throw fail('This project isn\'t showing yet');
+      const t = m[2] === 'like' ? 'dev_likes' : 'dev_follows', has = await DB.prepare(`SELECT 1 AS x FROM ${t} WHERE project=? AND addr=?`).bind(p.id, addr).first();
+      if (has) await DB.prepare(`DELETE FROM ${t} WHERE project=? AND addr=?`).bind(p.id, addr).run(); else await DB.prepare(`INSERT INTO ${t} (project,addr,created) VALUES (?,?,?)`).bind(p.id, addr, now).run();
+      const c = await DB.prepare(`SELECT COUNT(*) AS n FROM ${t} WHERE project=?`).bind(p.id).first();
+      return { ok: true, on: !has, n: c ? c.n : 0 };
+    }
+    if (m[2] === 'comment') {
+      if (p.state !== 'ok') throw fail('This project isn\'t showing yet');
+      const t = txt(b.text, 1000, 'Comment', true);
+      const n = await DB.prepare('SELECT COUNT(*) AS n FROM dev_comments WHERE by_addr=? AND created>?').bind(addr, now - 3600000).first();
+      if (n && n.n >= 30 && !adm) throw fail('That\'s a lot of comments this hour: try again later', 429);
+      await DB.prepare('INSERT INTO dev_comments (project,by_addr,by_name,text,created) VALUES (?,?,?,?,?)').bind(p.id, addr, me.character || '', t, now).run(); return { ok: true };
+    }
+    const why = txt(b.why, 500, 'Reason'), cm = b.comment ? Number(b.comment) || null : null;
+    await DB.prepare('INSERT INTO dev_reports (project,comment,by_addr,why,created) VALUES (?,?,?,?,?)').bind(p.id, cm, addr, why, now).run(); return { ok: true };
+  }
+  if ((m = /^comment\/(\d+)$/.exec(r)) && req.method === 'DELETE') {
+    need(); const c = await DB.prepare('SELECT c.id, c.by_addr, p.by_addr AS owner FROM dev_comments c JOIN dev_projects p ON p.id=c.project WHERE c.id=?').bind(Number(m[1])).first();
+    if (!c) throw fail('No such comment', 404); if (!(adm || c.by_addr === addr || c.owner === addr)) throw fail('You can only remove your own comments, or comments on your project', 403);
+    await DB.prepare('DELETE FROM dev_comments WHERE id=?').bind(c.id).run(); return { ok: true };
+  }
+  if (r === 'feed' && req.method === 'GET') {
+    need();
+    const rows = (await DB.prepare("SELECT u.id,u.kind,u.title,u.body,u.created,p.id AS pid,p.title AS ptitle FROM dev_updates u JOIN dev_follows f ON f.project=u.project AND f.addr=? JOIN dev_projects p ON p.id=u.project AND p.state='ok' ORDER BY u.created DESC LIMIT 50").bind(addr).all()).results;
+    return { ok: true, updates: rows };
+  }
+  if (r === 'review') {
+    need(); if (!adm) throw fail('Admins only', 403);
+    if (req.method === 'POST') {
+      const b = await body();
+      if (b.report) { await DB.prepare('UPDATE dev_reports SET done=? WHERE id=?').bind(now, Number(b.report)).run(); return { ok: true }; }
+      const p = await proj(String(b.id || '')), a = String(b.action || '');
+      if (a === 'approve') { await DB.prepare("UPDATE dev_projects SET state='ok' WHERE id=?").bind(p.id).run();
+        await DB.prepare('INSERT INTO dev_authors (addr,ok,by,updated) VALUES (?,1,?,?) ON CONFLICT(addr) DO UPDATE SET ok=1, by=excluded.by, updated=excluded.updated').bind(p.by_addr, me.character || '', now).run(); }
+      else if (a === 'reject') { await DB.prepare("UPDATE dev_projects SET state='rejected' WHERE id=?").bind(p.id).run(); }
+      else if (a === 'hide') { await DB.prepare("UPDATE dev_projects SET state='hidden' WHERE id=?").bind(p.id).run(); }
+      else if (a === 'show') { await DB.prepare("UPDATE dev_projects SET state='ok' WHERE id=?").bind(p.id).run(); }
+      else if (a === 'block') { await DB.prepare("UPDATE dev_projects SET state='hidden' WHERE by_addr=?").bind(p.by_addr).run();
+        await DB.prepare('INSERT INTO dev_authors (addr,ok,by,updated) VALUES (?,0,?,?) ON CONFLICT(addr) DO UPDATE SET ok=0, by=excluded.by, updated=excluded.updated').bind(p.by_addr, me.character || '', now).run(); }
+      else throw fail('Unknown action');
+      return { ok: true };
+    }
+    const pending = (await DB.prepare("SELECT * FROM dev_projects WHERE state='pending' ORDER BY created").all()).results.map(out);
+    const reports = (await DB.prepare('SELECT r.id, r.project, r.comment, r.why, r.created, p.title FROM dev_reports r LEFT JOIN dev_projects p ON p.id=r.project WHERE r.done IS NULL ORDER BY r.created DESC LIMIT 100').all()).results;
+    return { ok: true, pending, reports };
+  }
+  throw fail('Not found', 404);
+}
+
 async function ensureTables(env) {
   if (TABLES_OK) return;
   const DB = env.DB, run = sql => DB.prepare(sql).run().catch(() => null);
   await run('CREATE TABLE IF NOT EXISTS fits (id TEXT PRIMARY KEY, d TEXT NOT NULL, created INTEGER NOT NULL, ip TEXT, seen INTEGER)');
+  // Dev Corner: community projects, their updates, likes, follows, comments and reports; authors you've approved post straight away
+  await run('CREATE TABLE IF NOT EXISTS dev_projects (id TEXT PRIMARY KEY, by_addr TEXT NOT NULL, by_name TEXT, tribe TEXT, title TEXT NOT NULL, type TEXT NOT NULL, hl TEXT NOT NULL, descr TEXT, links TEXT, status TEXT NOT NULL, platforms TEXT, state TEXT NOT NULL, created INTEGER NOT NULL, updated INTEGER NOT NULL)');
+  await run('CREATE INDEX IF NOT EXISTS devp_state ON dev_projects(state, updated)');
+  await run('CREATE TABLE IF NOT EXISTS dev_updates (id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT, created INTEGER NOT NULL)');
+  await run('CREATE INDEX IF NOT EXISTS devu_p ON dev_updates(project, created)');
+  await run('CREATE TABLE IF NOT EXISTS dev_likes (project TEXT NOT NULL, addr TEXT NOT NULL, created INTEGER, PRIMARY KEY(project, addr))');
+  await run('CREATE TABLE IF NOT EXISTS dev_follows (project TEXT NOT NULL, addr TEXT NOT NULL, created INTEGER, PRIMARY KEY(project, addr))');
+  await run('CREATE TABLE IF NOT EXISTS dev_comments (id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, by_addr TEXT NOT NULL, by_name TEXT, text TEXT NOT NULL, created INTEGER NOT NULL)');
+  await run('CREATE INDEX IF NOT EXISTS devc_p ON dev_comments(project, created)');
+  await run('CREATE TABLE IF NOT EXISTS dev_reports (id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, comment INTEGER, by_addr TEXT NOT NULL, why TEXT, created INTEGER NOT NULL, done INTEGER)');
+  await run('CREATE TABLE IF NOT EXISTS dev_authors (addr TEXT PRIMARY KEY, ok INTEGER NOT NULL, by TEXT, updated INTEGER)');
   await run('CREATE INDEX IF NOT EXISTS fits_ip ON fits (ip, created)');
   await run('CREATE TABLE IF NOT EXISTS cycles (pkg TEXT PRIMARY KEY, first_seen INTEGER NOT NULL, label TEXT)');
   await run('ALTER TABLE cycles ADD COLUMN kind TEXT');   // how the chain is read: character (Cycle 7) or identity (Cycle 8+)

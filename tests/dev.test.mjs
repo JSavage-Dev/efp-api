@@ -1,0 +1,43 @@
+// Dev Corner: a first post waits for an admin, approval lets the author post at once, reading is public,
+// likes/follows toggle, comments and updates, owners only edit, reports reach the review list, bad input refused.
+import fs from 'node:fs';import { DatabaseSync } from 'node:sqlite';import {_test as T} from './.worker_test.mjs';
+const sq=new DatabaseSync(':memory:');sq.exec(fs.readFileSync('schema.sql','utf8'));
+const stmt=(sql)=>{let args=[];const st=sq.prepare(sql);const o={bind(...a){args=a;return o},async all(){return {results:st.all(...args)}},async first(){return st.get(...args)},async run(){const r=st.run(...args);return {meta:{changes:Number(r.changes)}}}};return o};
+const env={DB:{prepare:stmt},ADMIN_ADDRS:'0xadmin'};
+const who=(n,addr)=>({address:addr,character:n,characterId:'c'+n,tribeId:98000806,tribe:'The Saints',scope:'tribe:98000806',shared:true});
+const adm=who('James','0xadmin'),ann=who('Ann','0xann'),bob=who('Bob','0xbob');
+const ok=(c,m)=>console.log((c?'PASS':'FAIL')+' · '+m);
+const call=async(me,m,r,b,q='')=>{try{return await T.devRoute(r,new Request('https://x/api/dev/'+r+q,{method:m,body:b?JSON.stringify(b):undefined,headers:{'content-type':'application/json'}}),env,me,new URL('https://x/api/dev/'+r+q))}catch(e){return {err:e.message,status:e.status}}};
+const P={title:'Rift Tracker',type:'Maps & navigation',hl:'Rifts your tribe found',descr:'Long text',links:{web:'https://rifts.example',github:'https://github.com/x/y'},status:'In progress',platforms:['Web','Bogus']};
+
+const a=await call(ann,'POST','project',P);ok(a.ok&&a.state==='pending','a new author\'s first post waits for approval');
+ok((await call(null,'GET','projects')).projects.length===0,'a waiting post isn\'t shown to others');
+ok((await call(ann,'GET','projects')).projects.length===1,'its author still sees it');
+ok((await call(null,'GET','project/'+a.id)).status===404,'others can\'t open it either');
+ok((await call(null,'POST','project',P)).status===401,'posting needs sign-in');
+ok((await call(ann,'GET','review')).status===403,'review is for admins only');
+const rv=await call(adm,'GET','review');ok(rv.pending.length===1&&rv.pending[0].id===a.id,'the admin sees it waiting');
+await call(adm,'POST','review',{id:a.id,action:'approve'});
+const l=await call(null,'GET','projects');ok(l.projects.length===1&&l.projects[0].title==='Rift Tracker'&&l.types['Maps & navigation']===1,'approved: shown to everyone, with type counts');
+ok(JSON.stringify(l.projects[0].platforms)==='["Web"]','unknown platforms are dropped');
+const a2=await call(ann,'POST','project',{...P,title:'Second'});ok(a2.state==='ok','once approved, the author\'s next post shows at once');
+ok((await call(adm,'POST','project',{...P,title:'Admin post'})).state==='ok','an admin\'s post shows at once');
+ok((await call(bob,'PUT','project/'+a.id,{title:'Hijack'})).status===403,'someone else can\'t edit it');
+await call(ann,'PUT','project/'+a.id,{hl:'Better highlight'});ok((await call(null,'GET','project/'+a.id)).project.hl==='Better highlight','its author can edit it');
+ok((await call(bob,'POST','project/'+a.id+'/update',{title:'x'})).status===403,'only the author posts updates');
+await call(ann,'POST','project/'+a.id+'/update',{kind:'Released',title:'1.0 is out',body:'Notes'});
+let g=await call(null,'GET','project/'+a.id);ok(g.updates.length===1&&g.updates[0].title==='1.0 is out'&&g.project.status==='Released','an update shows, and Released marks the project released');
+let k=await call(bob,'POST','project/'+a.id+'/like');ok(k.on&&k.n===1,'a like turns on');k=await call(bob,'POST','project/'+a.id+'/like');ok(!k.on&&k.n===0,'a second press takes it back');
+await call(bob,'POST','project/'+a.id+'/follow');ok((await call(bob,'GET','projects','','?following=1')).projects.length===1,'followed projects filter');
+ok((await call(bob,'GET','feed')).updates.length===1,'the feed has updates from followed projects');
+await call(bob,'POST','project/'+a.id+'/comment',{text:'Nice!'});g=await call(ann,'GET','project/'+a.id);ok(g.comments.length===1&&g.comments[0].by==='Bob'&&g.comments[0].canDelete,'a comment shows with its pilot; the project\'s author may remove it');
+ok((await call(ann,'POST','project/'+a.id+'/comment',{text:''})).status===400,'an empty comment is refused');
+ok((await call(ann,'POST','project',{...P,links:{web:'javascript:alert(1)'}})).status===400,'a link that isn\'t https:// is refused');
+ok((await call(ann,'POST','project',{...P,type:'Nope'})).status===400,'an unknown type is refused');
+ok((await call(ann,'POST','project',{...P,hl:'x'.repeat(141)})).status===400,'a highlight over 140 characters is refused');
+await call(bob,'POST','project/'+a.id+'/report',{why:'spam'});ok((await call(adm,'GET','review')).reports.length===1,'a report reaches the review list');
+ok((await call(null,'GET','projects','','?q=second')).projects.length===1,'search finds by name');
+ok((await call(null,'GET','projects','','?type=Discord%20bots')).projects.length===0,'type filter');
+await call(adm,'POST','review',{id:a2.id,action:'block'});ok((await call(ann,'POST','project',{...P,title:'Again'})).status===403,'a blocked pilot can\'t post, and their posts are hidden');
+ok(!(await call(null,'GET','projects')).projects.some(p=>p.by==='Ann'),'hidden posts are gone from the list');
+ok((await call(ann,'DELETE','project/'+a.id)).ok&&sq.prepare('SELECT COUNT(*) n FROM dev_comments').get().n===0,'its author can delete a project, with its comments');
